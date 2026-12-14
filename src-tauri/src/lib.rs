@@ -1,3 +1,4 @@
+mod a11y;
 mod ap;
 mod license;
 mod pdf_worker;
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
 use pdf_worker::{
-    AnnotInfo, CompressOutcome, DocInfo, FieldInfo, ObjInfo, PageDiff, PdfRequest, PdfWorkerHandle,
+    A11yOutcome, AnnotInfo, CompressOutcome, DocInfo, FieldInfo, ObjInfo, PageDiff, PdfRequest, PdfWorkerHandle,
     RedactMatch, RedactOutcome, RedactRect, RedactVerification, RenderedPage, Rgba, SearchHit,
     VerifyRegion,
 };
@@ -243,6 +244,20 @@ async fn compress_document(app: tauri::AppHandle, id: u32) -> Result<CompressOut
 }
 
 #[tauri::command]
+async fn check_accessibility(app: tauri::AppHandle, id: u32) -> Result<a11y::Report, String> {
+    engine_call(app, move |reply| PdfRequest::CheckAccessibility { id, reply }).await
+}
+
+#[tauri::command]
+async fn fix_accessibility(
+    app: tauri::AppHandle,
+    id: u32,
+    fixes: a11y::Fixes,
+) -> Result<A11yOutcome, String> {
+    engine_call(app, move |reply| PdfRequest::FixAccessibility { id, fixes, reply }).await
+}
+
+#[tauri::command]
 async fn merge_append(
     app: tauri::AppHandle,
     id: u32,
@@ -421,7 +436,7 @@ fn set_settings(
 
 /// The document path Windows handed us via file association (double-click /
 /// "Open with"), if any. Association launches pass the document as the first
-/// argv. Covers both document types PDF-EZ opens (PDF, Markdown).
+/// argv. Covers both document types PD-EZ opens (PDF, Markdown).
 #[tauri::command]
 fn get_launch_file() -> Option<String> {
     std::env::args().skip(1).find(|a| {
@@ -495,6 +510,8 @@ pub fn run() {
             compare_documents,
             images_to_pdf,
             compress_document,
+            check_accessibility,
+            fix_accessibility,
             search_document,
             list_page_objects,
             set_text_object,
@@ -524,5 +541,5 @@ pub fn run() {
             read_file_base64
         ])
         .run(tauri::generate_context!())
-        .expect("error while running PDF-EZ");
+        .expect("error while running PD-EZ");
 }

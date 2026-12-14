@@ -349,7 +349,7 @@ fn verifying_key_from_der(leaf_der: &[u8]) -> Result<rsa::pkcs1v15::VerifyingKey
     let spki = &cert.tbs_certificate.subject_public_key_info;
     if spki.algorithm.oid.to_string() != OID_RSA {
         return Err(
-            "This certificate uses an ECDSA key — PDF-EZ signs with RSA store certificates for now"
+            "This certificate uses an ECDSA key — PD-EZ signs with RSA store certificates for now"
                 .to_string(),
         );
     }
@@ -459,7 +459,7 @@ mod tests {
         for cert in test_certs {
             let params = crate::sign::SignParams {
                 reason: "CNG test".into(),
-                name: "PDF-EZ".into(),
+                name: "PD-EZ".into(),
                 location: "".into(),
             };
             let signed = crate::sign::sign_pdf_windows_store(

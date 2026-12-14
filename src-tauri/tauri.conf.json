@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "PDF-EZ",
+  "productName": "PD-EZ",
   "version": "0.1.0",
   "identifier": "ai.zugabot.pdez",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "PDF-EZ",
+        "title": "PD-EZ",
         "width": 1280,
         "height": 860,
         "minWidth": 720,

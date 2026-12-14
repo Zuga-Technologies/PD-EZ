@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
-import { api, type DocInfo, type FieldInfo, type ObjInfo, type PageDiff, type RedactMatch, type RedactVerification, type SearchHit, type Settings, type StoreCert } from "../lib/api";
+import { api, type A11yFixes, type A11yReport, type DocInfo, type FieldInfo, type ObjInfo, type PageDiff, type RedactMatch, type RedactVerification, type SearchHit, type Settings, type StoreCert } from "../lib/api";
 import Icon from "./Icon.vue";
 
 interface RenderSlot {
@@ -955,7 +955,7 @@ function applyInfo(info: DocInfo) {
 async function confirmDiscard(): Promise<boolean> {
   if (!dirty.value) return true;
   return confirm("You have unsaved changes. Discard them?", {
-    title: "PDF-EZ",
+    title: "PD-EZ",
     kind: "warning",
   });
 }
@@ -1051,7 +1051,7 @@ async function deleteSelection() {
   const indices = selectionList.value;
   if (!indices.length || !doc.value) return;
   const noun = indices.length === 1 ? `page ${indices[0] + 1}` : `${indices.length} pages`;
-  if (!(await confirm(`Delete ${noun}?`, { title: "PDF-EZ", kind: "warning" }))) return;
+  if (!(await confirm(`Delete ${noun}?`, { title: "PD-EZ", kind: "warning" }))) return;
   void mutate(() => api.deletePages(doc.value!.id, indices));
 }
 
@@ -1385,6 +1385,181 @@ async function compressDoc() {
   }
 }
 
+// ---- print ----
+// Pages are rendered from the in-memory document (unsaved edits included),
+// teleported to <body>, and handed to the system print dialog. Printing in
+// the app avoids shelling out to whatever the default PDF handler is.
+const printOpen = ref(false);
+const printRange = ref<"all" | "custom">("all");
+const printCustom = ref("");
+const printBusy = ref(false);
+const printError = ref<string | null>(null);
+const printPages = ref<{ url: string; w: number; h: number; key: string }[]>([]);
+
+/** "1-3, 5" -> [0, 1, 2, 4]; throws a readable message on bad input. */
+function parsePageRange(text: string, count: number): number[] {
+  const out = new Set<number>();
+  for (const part of text.split(",").map((p) => p.trim()).filter(Boolean)) {
+    const m = part.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    if (!m) throw new Error(`"${part}" is not a page or range`);
+    const a = Number(m[1]);
+    const b = m[2] ? Number(m[2]) : a;
+    if (a < 1 || b < a || b > count) throw new Error(`Pages must be between 1 and ${count}`);
+    for (let p = a; p <= b; p++) out.add(p - 1);
+  }
+  if (!out.size) throw new Error("Enter at least one page");
+  return [...out].sort((x, y) => x - y);
+}
+
+function setPrintPageCss(css: string) {
+  let el = document.getElementById("pdez-print-style");
+  if (!el) {
+    el = document.createElement("style");
+    el.id = "pdez-print-style";
+    document.head.appendChild(el);
+  }
+  el.textContent = css;
+}
+
+function clearPrintPages() {
+  printPages.value = [];
+  setPrintPageCss("");
+}
+
+async function doPrint() {
+  if (!doc.value || printBusy.value) return;
+  printError.value = null;
+  let indices: number[];
+  try {
+    indices =
+      printRange.value === "all"
+        ? doc.value.pages.map((_, i) => i)
+        : parsePageRange(printCustom.value, doc.value.page_count);
+  } catch (e) {
+    printError.value = (e as Error).message;
+    return;
+  }
+  printBusy.value = true;
+  try {
+    // 200 DPI is sharp on paper; long jobs drop to 150 to bound memory.
+    const dpi = indices.length > 40 ? 150 : 200;
+    const pages: { url: string; w: number; h: number; key: string }[] = [];
+    const sizes = new Map<string, { w: number; h: number }>();
+    for (const i of indices) {
+      const dims = doc.value.pages[i];
+      const px = Math.round((dims.width / 72) * dpi);
+      const r = await api.renderPage(doc.value.id, i, px, true);
+      const w = Math.round(dims.width * 100) / 100;
+      const h = Math.round(dims.height * 100) / 100;
+      const key = `pz${Math.round(w)}x${Math.round(h)}`;
+      sizes.set(key, { w, h });
+      pages.push({ url: r.data_url, w, h, key });
+    }
+    setPrintPageCss(
+      "@page { margin: 0; }\n" +
+        [...sizes].map(([k, v]) => `@page ${k} { size: ${v.w}pt ${v.h}pt; margin: 0; }`).join("\n"),
+    );
+    printPages.value = pages;
+    await nextTick();
+    const imgs = Array.from(document.querySelectorAll<HTMLImageElement>(".pdez-print-root img"));
+    await Promise.all(imgs.map((img) => img.decode().catch(() => undefined)));
+    printOpen.value = false;
+    window.print();
+  } catch (e) {
+    printError.value = String(e);
+  } finally {
+    printBusy.value = false;
+  }
+}
+
+// ---- accessibility ----
+const a11yOpen = ref(false);
+const a11yBusy = ref(false);
+const a11yError = ref<string | null>(null);
+const a11yReport = ref<A11yReport | null>(null);
+const a11yLang = ref("");
+const a11yTitle = ref("");
+const a11yFieldText = reactive<Record<string, string>>({});
+const a11yFigText = reactive<Record<string, string>>({});
+
+function a11yFailing(id: string): boolean {
+  return a11yReport.value?.checks.some((c) => c.id === id && c.status === "fail") ?? false;
+}
+
+function resetA11yInputs(report: A11yReport) {
+  a11yLang.value = report.lang ?? (navigator.language || "en-US");
+  a11yTitle.value = report.title ?? title.value.replace(/\.pdf$/i, "");
+  for (const k of Object.keys(a11yFieldText)) delete a11yFieldText[k];
+  for (const k of Object.keys(a11yFigText)) delete a11yFigText[k];
+}
+
+async function runA11yCheck() {
+  if (!doc.value || a11yBusy.value) return;
+  a11yBusy.value = true;
+  a11yError.value = null;
+  try {
+    const report = await api.checkAccessibility(doc.value.id);
+    a11yReport.value = report;
+    resetA11yInputs(report);
+  } catch (e) {
+    a11yError.value = String(e);
+  } finally {
+    a11yBusy.value = false;
+  }
+}
+
+function openA11y() {
+  a11yOpen.value = true;
+  a11yReport.value = null;
+  void runA11yCheck();
+}
+
+const a11yFixes = computed<A11yFixes>(() => {
+  const r = a11yReport.value;
+  return {
+    lang: a11yFailing("lang") && a11yLang.value.trim() ? a11yLang.value.trim() : undefined,
+    title: a11yFailing("title") && a11yTitle.value.trim() ? a11yTitle.value.trim() : undefined,
+    display_title: a11yFailing("display_title"),
+    tab_order: a11yFailing("tab_order"),
+    field_descriptions: (r?.fields_missing_description ?? [])
+      .map((f) => ({ name: f.name, text: (a11yFieldText[f.name] ?? "").trim() }))
+      .filter((f) => f.text),
+    figure_alts: (r?.figures_missing_alt ?? [])
+      .map((f) => ({ obj: f.obj, gen: f.gen, text: (a11yFigText[`${f.obj}-${f.gen}`] ?? "").trim() }))
+      .filter((f) => f.text),
+  };
+});
+
+const a11yFixCount = computed(() => {
+  const f = a11yFixes.value;
+  return (
+    (f.lang ? 1 : 0) +
+    (f.title ? 1 : 0) +
+    (f.display_title ? 1 : 0) +
+    (f.tab_order ? 1 : 0) +
+    f.field_descriptions.length +
+    f.figure_alts.length
+  );
+});
+
+async function applyA11yFixes() {
+  if (!doc.value || a11yBusy.value || !a11yFixCount.value) return;
+  a11yBusy.value = true;
+  a11yError.value = null;
+  try {
+    const result = await api.fixAccessibility(doc.value.id, a11yFixes.value);
+    applyInfo(result.info);
+    dirty.value = true;
+    a11yReport.value = result.report;
+    resetA11yInputs(result.report);
+    status.value = "Accessibility fixes applied — Save to keep them";
+  } catch (e) {
+    a11yError.value = String(e);
+  } finally {
+    a11yBusy.value = false;
+  }
+}
+
 const compareOpen = ref(false);
 const compareBusy = ref(false);
 const compareError = ref<string | null>(null);
@@ -1480,6 +1655,12 @@ function onKeydown(e: KeyboardEvent) {
     return;
   }
   if (document.activeElement === searchInput.value) return; // typing a query
+  if (e.ctrlKey && e.key.toLowerCase() === "p") {
+    // Without this, WebView2 prints the app's own UI.
+    e.preventDefault();
+    if (doc.value) printOpen.value = true;
+    return;
+  }
   if (e.ctrlKey && e.key.toLowerCase() === "s") {
     e.preventDefault();
     e.shiftKey ? void saveAs() : void saveNow();
@@ -1505,6 +1686,8 @@ onMounted(() => {
   pageObserver = makeObserver(scroller.value, visiblePages, renderPageIfStale, evictPage);
   thumbObserver = makeObserver(rail.value, visibleThumbs, renderThumbIfStale);
   window.addEventListener("keydown", onKeydown);
+  // Drop the rendered print pages once the print dialog closes.
+  window.addEventListener("afterprint", clearPrintPages);
   void loadSettings();
   if (props.openPath) {
     if (/\.(md|markdown)$/i.test(props.openPath)) emit("switch-kind", props.openPath);
@@ -1520,6 +1703,8 @@ onBeforeUnmount(() => {
   pageObserver?.disconnect();
   thumbObserver?.disconnect();
   window.removeEventListener("keydown", onKeydown);
+  window.removeEventListener("afterprint", clearPrintPages);
+  clearPrintPages();
   if (doc.value) void api.closeDocument(doc.value.id);
 });
 </script>
@@ -1539,6 +1724,9 @@ onBeforeUnmount(() => {
         </button>
         <button class="iconbtn" :disabled="busy" title="Save as… (Ctrl+Shift+S)" aria-label="Save as" @click="saveAs">
           <Icon name="save-all" />
+        </button>
+        <button class="iconbtn" :disabled="busy" title="Print (Ctrl+P)" aria-label="Print" @click="printOpen = true">
+          <Icon name="printer" />
         </button>
       </template>
       <div class="spacer"></div>
@@ -1574,7 +1762,7 @@ onBeforeUnmount(() => {
       <div class="protect-card scan-card">
         <h2>Network &amp; privacy</h2>
         <p class="protect-hint">
-          PDF-EZ runs entirely on this machine. Nothing you open, edit, or save
+          PD-EZ runs entirely on this machine. Nothing you open, edit, or save
           is ever uploaded. The only features that can touch the network are the
           two below — both off unless you turn them on here.
         </p>
@@ -1840,6 +2028,121 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="printOpen && doc" class="protect-modal" @pointerdown.self="printOpen = false">
+      <form class="protect-card" @submit.prevent="doPrint">
+        <h2>Print {{ title }}</h2>
+        <label class="print-choice">
+          <input v-model="printRange" type="radio" value="all" /> All pages ({{ doc.page_count }})
+        </label>
+        <label class="print-choice">
+          <input v-model="printRange" type="radio" value="custom" /> Pages
+          <input
+            v-model="printCustom"
+            type="text"
+            placeholder="e.g. 1-3, 5"
+            aria-label="Pages to print"
+            @focus="printRange = 'custom'"
+          />
+        </label>
+        <p class="protect-hint">
+          Prints what you see, including unsaved edits and annotations. Your printer's own
+          dialog opens next.
+        </p>
+        <p v-if="printError" class="error">{{ printError }}</p>
+        <div class="protect-actions">
+          <span class="spacer"></span>
+          <button type="button" @click="printOpen = false">Cancel</button>
+          <button class="primary" type="submit" :disabled="printBusy">
+            {{ printBusy ? "Preparing pages…" : "Print" }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="a11yOpen && doc" class="protect-modal" @pointerdown.self="a11yOpen = false">
+      <div class="protect-card scan-card a11y-card" role="dialog" aria-labelledby="a11y-title">
+        <h2 id="a11y-title">Accessibility check</h2>
+        <p class="protect-hint">
+          Checks the basics a screen reader needs. Passing them does not make a file fully
+          accessible or compliant with any standard: reading order, headings and whether alt
+          text is meaningful still need a person to review.
+        </p>
+        <p v-if="a11yBusy && !a11yReport" class="protect-hint">Checking…</p>
+        <ul v-if="a11yReport" class="a11y-list">
+          <li v-for="c in a11yReport.checks" :key="c.id" :class="'a11y-' + c.status">
+            <span class="a11y-mark" aria-hidden="true">{{
+              c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : "!"
+            }}</span>
+            <div class="a11y-body">
+              <strong>{{ c.label }}</strong>
+              <span class="sr-only">{{
+                c.status === "pass" ? "passed" : c.status === "fail" ? "failed" : "warning"
+              }}.</span>
+              <span class="a11y-detail">{{ c.detail }}</span>
+              <input
+                v-if="c.id === 'lang' && c.status === 'fail'"
+                v-model="a11yLang"
+                placeholder="Language tag, e.g. en-US"
+                aria-label="Document language"
+              />
+              <input
+                v-if="c.id === 'title' && c.status === 'fail'"
+                v-model="a11yTitle"
+                placeholder="Document title"
+                aria-label="Document title"
+              />
+              <template v-if="c.id === 'fields' && c.status === 'fail'">
+                <label v-for="f in a11yReport.fields_missing_description" :key="f.name" class="a11y-item">
+                  <span>{{ f.name }}<template v-if="f.page"> (p.{{ f.page }})</template></span>
+                  <input v-model="a11yFieldText[f.name]" placeholder="What a reader should hear" />
+                </label>
+              </template>
+              <template v-if="c.id === 'figures' && c.status === 'fail'">
+                <label
+                  v-for="(f, i) in a11yReport.figures_missing_alt"
+                  :key="f.obj + '-' + f.gen"
+                  class="a11y-item"
+                >
+                  <span>Figure {{ i + 1 }}<template v-if="f.page"> (p.{{ f.page }})</template></span>
+                  <input v-model="a11yFigText[f.obj + '-' + f.gen]" placeholder="Describe the image" />
+                </label>
+              </template>
+            </div>
+          </li>
+        </ul>
+        <p v-if="a11yReport?.signed" class="report-warn">
+          This file is signed. Changing it would break the signature, so PD-EZ won't fix it.
+          Fix accessibility before signing.
+        </p>
+        <p v-if="a11yError" class="error">{{ a11yError }}</p>
+        <div class="protect-actions">
+          <button type="button" @click="a11yOpen = false">Close</button>
+          <span class="spacer"></span>
+          <button type="button" :disabled="a11yBusy" @click="runA11yCheck">Check again</button>
+          <button
+            class="primary"
+            :disabled="a11yBusy || !a11yFixCount || a11yReport?.signed"
+            @click="applyA11yFixes"
+          >
+            {{ a11yBusy && a11yReport ? "Fixing…" : `Fix ${a11yFixCount} item${a11yFixCount === 1 ? "" : "s"}` }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <Teleport to="body">
+      <div v-if="printPages.length" class="pdez-print-root" aria-hidden="true">
+        <div
+          v-for="(p, i) in printPages"
+          :key="i"
+          class="pdez-print-page"
+          :style="{ page: p.key, width: p.w + 'pt', height: p.h + 'pt' }"
+        >
+          <img :src="p.url" alt="" />
+        </div>
+      </div>
+    </Teleport>
+
     <div v-if="compareOpen" class="protect-modal" @pointerdown.self="compareOpen = false">
       <div class="protect-card scan-card compare-card">
         <h2>Compare with {{ compareOtherName }}</h2>
@@ -2003,6 +2306,12 @@ onBeforeUnmount(() => {
         </button>
         <button class="tool-item" :disabled="!doc || busy" @click="((signOpen = true), (signError = null))">
           <Icon name="pen-tool" /> Sign
+        </button>
+        <button class="tool-item" :disabled="!doc || busy" @click="openA11y">
+          <Icon name="accessibility" /> Accessibility check
+        </button>
+        <button class="tool-item" :disabled="!doc || busy" @click="printOpen = true">
+          <Icon name="printer" /> Print
         </button>
         <button class="tool-item" :disabled="!doc || busy" @click="doCompare">
           <Icon name="diff" /> Compare with…
@@ -2624,6 +2933,20 @@ button.danger { color: var(--danger); }
   font-weight: 600;
 }
 .scan-card { width: 27rem; max-height: 80vh; overflow-y: auto; }
+.a11y-card { width: 32rem; }
+.a11y-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.55rem; }
+.a11y-list li { display: flex; gap: 0.6rem; align-items: flex-start; font-size: 0.85rem; }
+.a11y-mark { width: 1.1rem; flex: none; text-align: center; font-weight: 700; }
+.a11y-pass .a11y-mark { color: var(--ok); }
+.a11y-fail .a11y-mark { color: var(--danger); }
+.a11y-warn .a11y-mark { color: var(--warn, #c88a2b); }
+.a11y-body { display: flex; flex-direction: column; gap: 0.25rem; flex: 1; min-width: 0; }
+.a11y-detail { color: var(--text-dim); }
+.a11y-item { display: flex; flex-direction: column; gap: 0.15rem; font-size: 0.8rem; }
+.a11y-body input { font: inherit; }
+.print-choice { display: flex; align-items: center; gap: 0.45rem; font-size: 0.88rem; }
+.print-choice input[type="text"] { flex: 1; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .compare-card { width: 34rem; }
 .compare-pages { display: flex; flex-direction: column; gap: 0.9rem; max-height: 60vh; overflow-y: auto; }
 .compare-page { border-top: 1px solid var(--chrome-line); padding-top: 0.5rem; }

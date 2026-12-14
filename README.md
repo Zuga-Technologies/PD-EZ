@@ -1,4 +1,4 @@
-# PDF-EZ
+# PD-EZ
 
 ![status](https://img.shields.io/badge/status-V1_IN_PROGRESS-blue)
 **Brand accent:** fountain-pen blue `#2b4acb` / `#7d95f2`
@@ -61,22 +61,41 @@ Tests: `cargo test` (license signature round-trip lives in `license.rs`).
 
 `src-tauri/src/license.rs` implements offline Ed25519 lease verification, and
 it stays in the tree as a working reference for airgapped license checking.
-**It does not gate the application.** PDF-EZ was briefly planned as a $4.99
+**It does not gate the application.** PD-EZ was briefly planned as a $4.99
 one-time product; that was dropped in favor of Apache-2.0. Nothing is locked,
 nothing needs activating, and no key is required to build or run.
 
 ## Related
 
-- Capability audit + tier plan: PDF-EZ scope-lock artifact (2026-07-05).
+- Capability audit + tier plan: PD-EZ scope-lock artifact (2026-07-05).
 - Monorepo host: `E:\Programming` (this is an embedded studio repo).
 
 ## Redaction: read this before you rely on it
 
-PDF-EZ redaction removes the underlying page objects rather than drawing a black
+PD-EZ redaction removes the underlying page objects rather than drawing a black
 box over them, which is the correct approach and the one most cheap tools get
 wrong. It is still **not certified for legal, medical, or classified material.**
 No independent audit has been performed. If a failed redaction would cause real
 harm in your situation, verify the output yourself before releasing it.
+
+## Accessibility check: what it covers
+
+Tools → Accessibility check looks for the basics a screen reader depends on:
+a tag tree, real text (not just scanned images), document language, a title
+shown in the window, tab order on pages with links or fields, descriptions on
+form fields, alt text on tagged figures, and embedded fonts. It can fill in the
+language, title, tab order, field descriptions and figure alt text for you.
+
+It does **not** build tags for an untagged file, and passing it does **not**
+mean a file meets PDF/UA, WCAG, Section 508 or any other standard. Reading
+order, headings and whether alt text is meaningful still need a person.
+A signed file is left alone, since changing it would break the signature.
+
+## Printing
+
+The Print button in the toolbar (or Ctrl+P) prints what is on screen, unsaved edits and annotations
+included, through the system print dialog. Pages are rendered by PD-EZ itself,
+so printing never hands the file to another app.
 
 ## License
 

@@ -14,6 +14,34 @@ export interface DocInfo {
   has_password: boolean;
 }
 
+export type A11yStatus = "pass" | "fail" | "warn";
+
+export interface A11yCheck {
+  id: string;
+  label: string;
+  status: A11yStatus;
+  detail: string;
+  fixable: boolean;
+}
+
+export interface A11yReport {
+  checks: A11yCheck[];
+  lang: string | null;
+  title: string | null;
+  fields_missing_description: { name: string; page: number | null }[];
+  figures_missing_alt: { obj: number; gen: number; page: number | null }[];
+  signed: boolean;
+}
+
+export interface A11yFixes {
+  lang?: string;
+  title?: string;
+  display_title: boolean;
+  tab_order: boolean;
+  field_descriptions: { name: string; text: string }[];
+  figure_alts: { obj: number; gen: number; text: string }[];
+}
+
 export interface RenderedPage {
   index: number;
   width_px: number;
@@ -193,6 +221,9 @@ export const api = {
     invoke<{ info: DocInfo; bytes_before: number; bytes_after: number }>("compress_document", {
       id,
     }),
+  checkAccessibility: (id: number) => invoke<A11yReport>("check_accessibility", { id }),
+  fixAccessibility: (id: number, fixes: A11yFixes) =>
+    invoke<{ info: DocInfo; report: A11yReport }>("fix_accessibility", { id, fixes }),
   listAnnotations: (id: number, page: number) =>
     invoke<AnnotInfo[]>("list_annotations", { id, page }),
   addHighlight: (

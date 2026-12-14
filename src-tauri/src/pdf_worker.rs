@@ -39,6 +39,12 @@ pub struct CompressOutcome {
     pub bytes_after: u64,
 }
 
+#[derive(Serialize)]
+pub struct A11yOutcome {
+    pub info: DocInfo,
+    pub report: crate::a11y::Report,
+}
+
 #[derive(Serialize, Clone)]
 pub struct ObjInfo {
     pub page: u16,
@@ -348,6 +354,17 @@ pub enum PdfRequest {
         id: u32,
         reply: Sender<Result<CompressOutcome, String>>,
     },
+    /// Accessibility check of the current in-memory state (unsaved edits included).
+    CheckAccessibility {
+        id: u32,
+        reply: Sender<Result<crate::a11y::Report, String>>,
+    },
+    /// Apply accessibility repairs; result replaces the in-memory document.
+    FixAccessibility {
+        id: u32,
+        fixes: crate::a11y::Fixes,
+        reply: Sender<Result<A11yOutcome, String>>,
+    },
     /// Append every page of each file (in order) to the end of the document.
     MergeAppend {
         id: u32,
@@ -634,6 +651,12 @@ pub fn spawn(resource_dir: Option<PathBuf>) -> PdfWorkerHandle {
                     PdfRequest::Compress { id, reply } => {
                         let _ = reply.send(compress(pdfium, &mut docs, id, qpdf.as_deref()));
                     }
+                    PdfRequest::CheckAccessibility { id, reply } => {
+                        let _ = reply.send(check_accessibility(&mut docs, id, qpdf.as_deref()));
+                    }
+                    PdfRequest::FixAccessibility { id, fixes, reply } => {
+                        let _ = reply.send(fix_accessibility(pdfium, &mut docs, id, &fixes, qpdf.as_deref()));
+                    }
                     PdfRequest::MergeAppend { id, paths, reply } => {
                         let _ = reply.send(merge_append(pdfium, &mut docs, id, &paths));
                     }
@@ -706,6 +729,8 @@ fn fail(req: PdfRequest, err: &str) {
         PdfRequest::SetFormField { reply, .. } => drop(reply.send(Err(e))),
         PdfRequest::SearchDocument { reply, .. } => drop(reply.send(Err(e))),
         PdfRequest::Compress { reply, .. } => drop(reply.send(Err(e))),
+        PdfRequest::CheckAccessibility { reply, .. } => drop(reply.send(Err(e))),
+        PdfRequest::FixAccessibility { reply, .. } => drop(reply.send(Err(e))),
         PdfRequest::MergeAppend { reply, .. } => drop(reply.send(Err(e))),
         PdfRequest::ListAnnotations { reply, .. } => drop(reply.send(Err(e))),
         PdfRequest::AddHighlight { reply, .. } => drop(reply.send(Err(e))),
@@ -2440,6 +2465,80 @@ fn find_patterns(
     Ok(out)
 }
 
+// ---- accessibility ----
+
+/// lopdf checks on the plain snapshot, plus one PDFium check lopdf can't do
+/// well: pages with no extractable text (scans) are unreadable aloud.
+fn check_accessibility(
+    docs: &mut HashMap<u32, OpenDoc>,
+    id: u32,
+    qpdf: Option<&std::path::Path>,
+) -> Result<crate::a11y::Report, String> {
+    let plain = snapshot_plain_bytes(docs, id, qpdf)?;
+    let mut report = crate::a11y::check_bytes(&plain)?;
+    add_text_check(docs, id, &mut report)?;
+    Ok(report)
+}
+
+fn add_text_check(
+    docs: &HashMap<u32, OpenDoc>,
+    id: u32,
+    report: &mut crate::a11y::Report,
+) -> Result<(), String> {
+    use crate::a11y::{Check, Status};
+    let entry = docs.get(&id).ok_or("Document is not open")?;
+    let count = entry.doc.pages().len() as u16;
+    let mut empty: Vec<u16> = Vec::new();
+    for i in 0..count {
+        if page_text(docs, id, i)?.trim().is_empty() {
+            empty.push(i + 1);
+        }
+    }
+    let shown: Vec<String> = empty.iter().take(8).map(|n| n.to_string()).collect();
+    let more = if empty.len() > 8 { format!(" and {} more", empty.len() - 8) } else { String::new() };
+    report.checks.insert(
+        1,
+        Check {
+            id: "text",
+            label: "Real text, not just images".into(),
+            status: if empty.is_empty() { Status::Pass } else { Status::Fail },
+            detail: if empty.is_empty() {
+                format!("All {count} pages have text a reader can speak.")
+            } else {
+                format!(
+                    "Page {}{more} has no text (likely scanned). Run Scan & OCR first.",
+                    shown.join(", ")
+                )
+            },
+            fixable: false,
+        },
+    );
+    Ok(())
+}
+
+fn fix_accessibility(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<u32, OpenDoc>,
+    id: u32,
+    fixes: &crate::a11y::Fixes,
+    qpdf: Option<&std::path::Path>,
+) -> Result<A11yOutcome, String> {
+    let plain = snapshot_plain_bytes(docs, id, qpdf)?;
+    let fixed = crate::a11y::apply_fixes(&plain, fixes)?;
+    let mut report = crate::a11y::check_bytes(&fixed)?;
+    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    entry.doc = pdfium
+        .load_pdf_from_byte_vec(fixed, None)
+        .map_err(|e| format!("Repaired file failed to reopen: {e}"))?;
+    // The snapshot is decrypted and has real appearance streams (as in signing);
+    // save_password still re-encrypts on save.
+    entry.doc_password = None;
+    entry.session_highlights.clear();
+    add_text_check(docs, id, &mut report)?;
+    let entry = docs.get(&id).ok_or("Document is not open")?;
+    Ok(A11yOutcome { info: make_info(id, entry), report })
+}
+
 // ---- signing ----
 
 /// The current document as plain (decrypted, appearance-fixed) bytes — the same
@@ -3228,6 +3327,50 @@ mod tests {
         let reopened = open_doc(pdfium, &mut docs, &mut next_id, tmp.clone(), None).unwrap();
         assert_eq!(reopened.page_count, 4);
 
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    /// Accessibility check runs through the engine (PDFium text check
+    /// included), and repairs survive a PDFium save to disk.
+    #[test]
+    fn accessibility_fix_survives_save() {
+        use crate::a11y::{check_bytes, Fixes, Status};
+        let _guard = ENGINE_LOCK.lock().unwrap();
+        let Some(pdfium) = test_pdfium() else { return };
+
+        let tmp = std::env::temp_dir().join("pdez-test-a11y.pdf");
+        {
+            let mut doc = pdfium.create_new_pdf().unwrap();
+            for _ in 0..2 {
+                doc.pages_mut().create_page_at_end(PdfPagePaperSize::a4()).unwrap();
+            }
+            doc.save_to_file(&tmp).unwrap();
+        }
+        let mut docs = HashMap::new();
+        let mut next_id = 1;
+        let info = open_doc(pdfium, &mut docs, &mut next_id, tmp.clone(), None).unwrap();
+
+        let status = |r: &crate::a11y::Report, id: &str| r.checks.iter().find(|c| c.id == id).unwrap().status;
+        let before = check_accessibility(&mut docs, info.id, None).unwrap();
+        assert_eq!(status(&before, "lang"), Status::Fail);
+        assert_eq!(status(&before, "text"), Status::Fail, "blank pages have no text");
+
+        let fixes = Fixes {
+            lang: Some("en-US".into()),
+            title: Some("Engine test".into()),
+            display_title: true,
+            ..Default::default()
+        };
+        let out = fix_accessibility(pdfium, &mut docs, info.id, &fixes, None).unwrap();
+        assert_eq!(out.info.page_count, 2);
+        assert_eq!(status(&out.report, "lang"), Status::Pass);
+
+        save_doc(pdfium, &mut docs, info.id, None, None).unwrap();
+        let saved = check_bytes(&std::fs::read(&tmp).unwrap()).unwrap();
+        for id in ["lang", "title", "display_title"] {
+            assert_eq!(status(&saved, id), Status::Pass, "{id} lost on save");
+        }
+        assert_eq!(saved.lang.as_deref(), Some("en-US"));
         let _ = std::fs::remove_file(tmp);
     }
 
