@@ -138,6 +138,8 @@ export interface RedactVerification {
   regions_checked: number;
   leftover: LeftoverText[];
   remaining_matches: RedactMatch[];
+  /** What the checks could not look at; anything here means "not verified". */
+  unchecked: { pages: number[]; unplaced_chars: number; unplaced_matches: number };
 }
 
 export interface DiffSegment {

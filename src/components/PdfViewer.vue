@@ -118,6 +118,20 @@ const reportRemovedTotal = computed(() => {
   const r = redactReport.value;
   return r ? r.removedText + r.removedImages + r.removedOther : 0;
 });
+/** Why the proof pass is incomplete, or "" when it looked at everything. */
+const reportUnchecked = computed(() => {
+  const u = redactReport.value?.verify?.unchecked;
+  if (!u) return "";
+  const parts: string[] = [];
+  if (u.pages.length) {
+    const shown = u.pages.slice(0, 20).map((p) => p + 1).join(", ");
+    const more = u.pages.length > 20 ? ` and ${u.pages.length - 20} more` : "";
+    parts.push(`the text on page ${shown}${more} could not be read`);
+  }
+  if (u.unplaced_chars) parts.push(`${u.unplaced_chars} character(s) on redacted pages have no position`);
+  if (u.unplaced_matches) parts.push(`${u.unplaced_matches} sensitive pattern(s) have no position on the page`);
+  return parts.join("; ");
+});
 const redactScanOpen = ref(false);
 const scanning = ref(false);
 const redactKinds = reactive({ SSN: true, Email: true, Card: true, Phone: false });
@@ -1979,9 +1993,14 @@ onBeforeUnmount(() => {
         </p>
 
         <template v-if="redactReport.verify">
-          <p :class="redactReport.verify.leftover.length ? 'report-bad' : 'report-ok'">
+          <p v-if="reportUnchecked" class="report-bad">
+            ⚠ NOT fully verified: {{ reportUnchecked }}. Check the file yourself before you send it.
+          </p>
+          <p :class="redactReport.verify.leftover.length ? 'report-bad' : reportUnchecked ? 'report-warn' : 'report-ok'">
             {{ redactReport.verify.leftover.length
               ? "⚠ Text is still extractable under a redacted area — do NOT send this file:"
+              : reportUnchecked
+              ? "Nothing was found under the redacted areas in the parts that could be checked."
               : "✓ Verified: nothing under the redacted areas is selectable or extractable anymore." }}
           </p>
           <ul v-if="redactReport.verify.leftover.length" class="report-list">
@@ -1990,9 +2009,11 @@ onBeforeUnmount(() => {
             </li>
           </ul>
 
-          <p :class="redactReport.verify.remaining_matches.length ? 'report-warn' : 'report-ok'">
+          <p :class="redactReport.verify.remaining_matches.length || reportUnchecked ? 'report-warn' : 'report-ok'">
             {{ redactReport.verify.remaining_matches.length
               ? `⚠ A fresh scan still finds ${redactReport.verify.remaining_matches.length} sensitive pattern(s) elsewhere in the document — left unmarked or never scanned:`
+              : reportUnchecked
+              ? "A fresh scan finds no sensitive patterns in the parts that could be checked."
               : "✓ Verified: a fresh scan of the whole document finds no SSNs, emails, card numbers, or phone numbers." }}
           </p>
           <ul v-if="redactReport.verify.remaining_matches.length" class="report-list">
@@ -2009,6 +2030,7 @@ onBeforeUnmount(() => {
           <p><strong>Before you send this file, check yourself:</strong></p>
           <ul>
             <li>Save first — the file on disk only changes when you save.</li>
+            <li>This check is not certified for legal, medical, or classified material.</li>
             <li>Document properties (title, author, other metadata) are not scanned.</li>
             <li>
               The scan reads the text layer only — words inside pictures or un-OCR'd

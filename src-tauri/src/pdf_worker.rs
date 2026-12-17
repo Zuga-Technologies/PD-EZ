@@ -152,6 +152,20 @@ pub struct RedactVerification {
     /// Full-document pattern re-sweep. Non-empty means sensitive-looking data
     /// is still in the file — either deliberately left or never marked.
     pub remaining_matches: Vec<RedactMatch>,
+    /// What the two checks above could NOT look at. Anything here means the
+    /// result is incomplete, so the report must not say "Verified".
+    pub unchecked: Unchecked,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct Unchecked {
+    /// Pages whose text layer could not be read (0-based, sorted, unique).
+    pub pages: Vec<u16>,
+    /// Visible characters on redacted pages with no position, so nothing can
+    /// say whether they sit under a redaction.
+    pub unplaced_chars: u32,
+    /// Pattern matches the sweep found but could not place on a page.
+    pub unplaced_matches: u32,
 }
 
 /// One word-level change in a page's text, aligned to the other document's
@@ -2304,6 +2318,7 @@ fn verify_redactions(
     pages.sort_unstable();
     pages.dedup();
 
+    let (remaining_matches, mut unchecked) = sweep_patterns(docs, id, kinds)?;
     let mut leftover = Vec::new();
     for page_index in pages {
         let page = doc
@@ -2316,11 +2331,22 @@ fn verify_redactions(
             .filter(|r| r.page == page_index)
             .map(|r| rect_to_page(ctx, r.left, r.bottom, r.right, r.top))
             .collect();
-        let Ok(text) = page.text() else { continue };
+        let Ok(text) = page.text() else {
+            unchecked.pages.push(page_index);
+            continue;
+        };
         let mut found = String::new();
         for c in text.chars().iter() {
-            let Some(ch) = c.unicode_char() else { continue };
-            let Ok(b) = c.tight_bounds() else { continue };
+            let ch = c.unicode_char();
+            let Ok(b) = c.tight_bounds() else {
+                // Spaces and line ends legitimately have no box.
+                if ch.map_or(true, |ch| !ch.is_whitespace() && !ch.is_control()) {
+                    unchecked.unplaced_chars += 1;
+                }
+                continue;
+            };
+            // A glyph with no text mapping can still be copied as garbage.
+            let ch = ch.unwrap_or('\u{FFFD}');
             let cb = (b.left().value, b.bottom().value, b.right().value, b.top().value);
             if page_rects.iter().any(|&r| rects_intersect(r, cb)) {
                 found.push(ch);
@@ -2332,10 +2358,13 @@ fn verify_redactions(
         }
     }
 
+    unchecked.pages.sort_unstable();
+    unchecked.pages.dedup();
     Ok(RedactVerification {
         regions_checked: regions.len() as u32,
         leftover,
-        remaining_matches: find_patterns(docs, id, kinds)?,
+        remaining_matches,
+        unchecked,
     })
 }
 
@@ -2405,16 +2434,35 @@ fn find_patterns(
     id: u32,
     kinds: &[String],
 ) -> Result<Vec<RedactMatch>, String> {
+    Ok(sweep_patterns(docs, id, kinds)?.0)
+}
+
+/// `find_patterns` plus what the sweep could not look at.
+fn sweep_patterns(
+    docs: &HashMap<u32, OpenDoc>,
+    id: u32,
+    kinds: &[String],
+) -> Result<(Vec<RedactMatch>, Unchecked), String> {
     let doc = &docs.get(&id).ok_or("Document is not open")?.doc;
     let regexes = pattern_regexes(kinds);
+    let mut unchecked = Unchecked::default();
     if regexes.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), unchecked));
     }
 
     let mut out = Vec::new();
-    'pages: for (page_index, page) in doc.pages().iter().enumerate() {
+    // By index, not `pages().iter()`: the iterator stops at the first page it
+    // cannot load, which would silently leave the rest of the file unswept.
+    'pages: for page_index in 0..doc.pages().len() {
+        let Ok(page) = doc.pages().get(page_index) else {
+            unchecked.pages.push(page_index as u16);
+            continue;
+        };
         let ctx = space_ctx(&page);
-        let Ok(text) = page.text() else { continue };
+        let Ok(text) = page.text() else {
+            unchecked.pages.push(page_index as u16);
+            continue;
+        };
 
         // Rebuild the page string ourselves so byte offsets line up with a
         // parallel per-character bounds table.
@@ -2444,7 +2492,8 @@ fn find_patterns(
                     }
                 }
                 if l > r || b > t {
-                    continue; // no positioned glyphs for this match
+                    unchecked.unplaced_matches += 1; // no positioned glyphs
+                    continue;
                 }
                 let (left, bottom, right, top) = rect_to_display(ctx, l, b, r, t);
                 out.push(RedactMatch {
@@ -2462,7 +2511,7 @@ fn find_patterns(
             }
         }
     }
-    Ok(out)
+    Ok((out, unchecked))
 }
 
 // ---- accessibility ----
@@ -2954,6 +3003,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(proof.regions_checked, 1);
+        assert!(
+            proof.unchecked.pages.is_empty()
+                && proof.unchecked.unplaced_chars == 0
+                && proof.unchecked.unplaced_matches == 0,
+            "a normal document must verify with nothing left unchecked"
+        );
         assert!(
             proof.leftover.is_empty(),
             "verify found text under an applied redaction: {:?}",
