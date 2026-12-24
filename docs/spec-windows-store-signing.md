@@ -12,7 +12,7 @@ The Sign panel gets a second identity source above the existing .pfx picker:
 ```
 Sign this document
   ( ) Windows certificate store        <- default when the store has any
-        [Antonio Delgado  ·  RSA  ·  TPM-backed  ·  expires 2027-03-01  v]
+        [Document signer  ·  RSA  ·  TPM-backed  ·  expires 2027-03-01  v]
   ( ) Digital ID file (.pfx / .p12)
         [Choose digital ID...]  [password]
 ```

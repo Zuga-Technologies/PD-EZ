@@ -21,6 +21,10 @@ src/                Vue 3 + TypeScript + Vite frontend (PDF viewer, Markdown
 src-tauri/          Tauri v2 shell, pure Rust (no sidecar runtime)
   src/pdf_worker.rs  Dedicated engine thread owning PDFium (not thread-safe) +
                      all open documents; commands talk to it over mpsc
+  src/redact.rs      Redaction of what is not page content: notes, links, form
+                     fields and their stored values
+  src/safe_write.rs  Every save: temporary file in the same folder, flushed and
+                     checked, then swapped in for the old file
   src/license.rs     Ed25519 lease verification (offline, pubkey baked in)
   src/bin/mint_lease.rs  Dev tool: mint signed leases (feature: dev-tools)
   pdfium/            pdfium.dll (fetched, not committed — BSD-3, non-V8 build)
@@ -55,7 +59,9 @@ cargo run --features dev-tools --bin mint_lease -- you@example.com order-42
 # then import the .lease via the app's activation screen
 ```
 
-Tests: `cargo test` (license signature round-trip lives in `license.rs`).
+Tests: `cargo test` in `src-tauri/` (needs the fetched `pdfium.dll`; engine tests
+skip themselves without it), `pnpm test` for the frontend logic (Node 22.18 or
+newer), and `pnpm build` for the type check.
 
 ## Licensing code (retained, not enforced)
 
@@ -74,7 +80,13 @@ nothing needs activating, and no key is required to build or run.
 
 PD-EZ redaction removes the underlying page objects rather than drawing a black
 box over them, which is the correct approach and the one most cheap tools get
-wrong. It is still **not certified for legal, medical, or classified material.**
+wrong. Notes, links and form fields that touch a box go too, with their stored
+values and drawn appearances. A field that also appears on another page loses its
+value there as well, because both places show the same stored value. The report
+names what it could not check, and says "Verified" only when there is nothing on
+that list.
+
+It is still **not certified for legal, medical, or classified material.**
 No independent audit has been performed. If a failed redaction would cause real
 harm in your situation, verify the output yourself before releasing it.
 
