@@ -1,9 +1,9 @@
 //! User settings, persisted as `settings.json` in the app data directory.
 //!
 //! The whole point of this module is the network contract: PD-EZ is offline
-//! by default and the ONLY features that may ever touch the network are the two
-//! flags below — both off until the user turns them on. Every online action
-//! must pass [`require`] first, so a feature can never quietly dial out.
+//! by default and the ONLY feature that may ever touch the network is the flag
+//! below — off until the user turns it on. Every online action must pass
+//! [`require`] first, so a feature can never quietly dial out.
 
 use std::path::{Path, PathBuf};
 
@@ -24,11 +24,6 @@ pub struct Settings {
     /// (upgrades a signature from B-B to B-T). Off by default.
     #[serde(default)]
     pub allow_trusted_timestamp: bool,
-    /// Allow OCSP / CRL revocation checks when verifying a signature. Off by
-    /// default — offline verification still checks document integrity, the
-    /// cryptography, and the certificate chain math.
-    #[serde(default)]
-    pub allow_online_verification: bool,
     /// Which timestamp authority "Add trusted time" contacts. User-editable —
     /// the network policy is every online action is named, never silent.
     #[serde(default = "default_tsa_url")]
@@ -39,23 +34,20 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             allow_trusted_timestamp: false,
-            allow_online_verification: false,
             tsa_url: default_tsa_url(),
         }
     }
 }
 
-/// The two — and only two — features permitted to go online.
+/// The features permitted to go online: one.
 pub enum OnlineFeature {
     TrustedTimestamp,
-    OnlineVerification,
 }
 
 impl OnlineFeature {
     fn label(&self) -> &'static str {
         match self {
             OnlineFeature::TrustedTimestamp => "Trusted timestamp",
-            OnlineFeature::OnlineVerification => "Online verification",
         }
     }
 }
@@ -84,7 +76,6 @@ pub fn require(dir: &Path, feature: OnlineFeature) -> Result<(), String> {
     let s = load(dir);
     let allowed = match feature {
         OnlineFeature::TrustedTimestamp => s.allow_trusted_timestamp,
-        OnlineFeature::OnlineVerification => s.allow_online_verification,
     };
     if allowed {
         Ok(())

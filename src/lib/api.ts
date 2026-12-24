@@ -169,7 +169,6 @@ export interface PageDiff {
 
 export interface Settings {
   allow_trusted_timestamp: boolean;
-  allow_online_verification: boolean;
   tsa_url: string;
 }
 

@@ -209,7 +209,6 @@ function addChosenMatches() {
 const settingsOpen = ref(false);
 const settings = ref<Settings>({
   allow_trusted_timestamp: false,
-  allow_online_verification: false,
   tsa_url: "",
 });
 
@@ -1832,8 +1831,8 @@ onBeforeUnmount(() => {
         <h2>Network &amp; privacy</h2>
         <p class="protect-hint">
           PD-EZ runs entirely on this machine. Nothing you open, edit, or save
-          is ever uploaded. The only features that can touch the network are the
-          two below — both off unless you turn them on here.
+          is ever uploaded. The only feature that can touch the network is the
+          one below — off unless you turn it on here.
         </p>
         <div class="net-toggle">
           <label class="switch">
@@ -1855,20 +1854,6 @@ onBeforeUnmount(() => {
                 @change="setTsaUrl(($event.target as HTMLInputElement).value)"
               />
             </label>
-          </div>
-        </div>
-        <div class="net-toggle">
-          <label class="switch">
-            <input
-              type="checkbox"
-              :checked="settings.allow_online_verification"
-              @change="toggleSetting('allow_online_verification')"
-            />
-            <span class="switch-track"></span>
-          </label>
-          <div class="net-copy">
-            <strong>Online signature verification</strong>
-            <span>When checking a signature, contact the issuer to see if the certificate was revoked (OCSP&nbsp;/&nbsp;CRL). Off = integrity, cryptography, and chain math are still verified — just not revocation.</span>
           </div>
         </div>
         <p class="net-foot">
