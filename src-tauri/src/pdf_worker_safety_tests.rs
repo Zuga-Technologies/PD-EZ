@@ -314,7 +314,7 @@ fn redaction_works_on_a_protected_file() {
     let mut docs = HashMap::new();
     let mut next = 1;
     let info = open_doc(pdfium, &mut docs, &mut next, path.clone(), None).unwrap();
-    docs.get_mut(&info.id).unwrap().save_password = Some("pw12".into());
+    set_password(&mut docs, info.id, Some("pw12".into())).unwrap();
     save_doc(pdfium, &mut docs, info.id, None, Some(&qpdf)).unwrap();
 
     let open = |docs: &mut _, next: &mut _| open_doc(pdfium, docs, next, path.clone(), Some("pw12".into()));

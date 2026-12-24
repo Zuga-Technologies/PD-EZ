@@ -33,6 +33,12 @@ const questions: CloseQuestions = {
       okLabel: "Close anyway",
       cancelLabel: "Keep open",
     }),
+  failed: async (why) => {
+    await message(`PD-EZ stayed open because what you were typing could not be added:\n${why}`, {
+      title: "PD-EZ",
+      kind: "warning",
+    });
+  },
 };
 
 let asking = false;

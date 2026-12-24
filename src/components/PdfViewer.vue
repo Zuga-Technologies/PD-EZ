@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { api, type A11yFixes, type A11yReport, type DocInfo, type FieldInfo, type ObjInfo, type PageDiff, type RedactMatch, type RedactVerification, type SearchHit, type Settings, type StoreCert } from "../lib/api";
-import { sameText, timestampBlocked, type OpenWork } from "../lib/unsaved";
+import { applyDrafts, sameText, saveAsking, timestampBlocked, type OpenWork } from "../lib/unsaved";
 import Icon from "./Icon.vue";
 
 interface RenderSlot {
@@ -523,25 +523,24 @@ function handleEditClick(index: number, px: number, py: number): void {
   }
 }
 
-/** False when the edit could not be applied. */
-async function submitObjEditor(): Promise<boolean> {
+/** Returns why, when the edit could not be applied. */
+async function submitObjEditor(): Promise<string | null> {
   const ed = objEditor.value;
   objEditor.value = null;
-  if (!ed || !doc.value) return true;
+  if (!ed || !doc.value) return null;
   const before = objectsByPage.value.get(ed.page)?.find((o) => o.index === ed.index);
-  if (before && sameText(before.text, ed.value)) return true;
+  if (before && sameText(before.text, ed.value)) return null;
   try {
     const objects = await api.setTextObject(doc.value.id, ed.page, ed.index, ed.value);
     const next = new Map(objectsByPage.value);
     next.set(ed.page, objects);
     objectsByPage.value = next;
     dirty.value = true;
-    await refreshPage(ed.page);
-    return true;
   } catch (e) {
-    error.value = String(e);
-    return false;
+    return (error.value = String(e));
   }
+  await refreshPage(ed.page);
+  return null;
 }
 
 function onObjEditorBlur(event: FocusEvent) {
@@ -739,29 +738,28 @@ function fieldCss(f: FieldInfo) {
   };
 }
 
-/** False when the value could not be set. */
-async function applyFieldValue(page: number, index: number, value: string): Promise<boolean> {
-  if (!doc.value) return true;
+/** Returns why, when the value could not be set. */
+async function applyFieldValue(page: number, index: number, value: string): Promise<string | null> {
+  if (!doc.value) return null;
   const before = fieldsByPage.value.get(page)?.find((f) => f.index === index);
-  if (before?.kind === "Text" && sameText(before.value, value)) return true;
+  if (before?.kind === "Text" && sameText(before.value, value)) return null;
   try {
     const fields = await api.setFormField(doc.value.id, page, index, value);
     const next = new Map(fieldsByPage.value);
     next.set(page, fields);
     fieldsByPage.value = next;
     dirty.value = true;
-    await refreshPage(page);
-    return true;
   } catch (e) {
-    error.value = String(e);
-    return false;
+    return (error.value = String(e));
   }
+  await refreshPage(page);
+  return null;
 }
 
-async function submitFieldEditor(): Promise<boolean> {
+async function submitFieldEditor(): Promise<string | null> {
   const ed = fieldEditor.value;
   fieldEditor.value = null;
-  return ed ? applyFieldValue(ed.page, ed.index, ed.value) : true;
+  return ed ? applyFieldValue(ed.page, ed.index, ed.value) : null;
 }
 
 function onEditorBlur(event: FocusEvent) {
@@ -1304,30 +1302,35 @@ async function deleteSelectedAnnot() {
   }
 }
 
-async function submitNote() {
+/** Returns why, when the note could not be added; its box then stays open. */
+async function submitNote(): Promise<string | null> {
   const draft = noteDraft.value;
   noteDraft.value = null;
-  if (!draft || !draft.text.trim() || !doc.value) return;
+  if (!draft || !draft.text.trim() || !doc.value) return null;
   const [x, y] = cssToPdf(draft.page, draft.x, draft.y);
-  await addAnnotation(draft.page, null, (id) =>
+  const problem = await addAnnotation(draft.page, null, (id) =>
     api.addNote(id, draft.page, x, y, draft.text.trim()),
   );
+  if (problem !== null) noteDraft.value ??= draft;
+  return problem;
 }
 
+/** Returns why, when the mark could not be added. */
 async function addAnnotation(
   index: number,
   mark: PendingMark | null,
   op: (docId: number) => Promise<import("../lib/api").AnnotInfo[]>,
-) {
-  if (!doc.value) return;
+): Promise<string | null> {
+  if (!doc.value) return null;
   if (mark) pendingMarks.value.push(mark);
   try {
     const annots = await op(doc.value.id);
     if (annots.length) undoStack.push({ page: index, index: annots.length - 1 });
     dirty.value = true;
     await refreshPage(index);
+    return null;
   } catch (e) {
-    error.value = String(e);
+    return (error.value = String(e));
   } finally {
     if (mark) pendingMarks.value = pendingMarks.value.filter((m) => m.key !== mark.key);
   }
@@ -1651,12 +1654,27 @@ async function mergeFiles() {
   await mutate(() => api.mergeAppend(doc.value!.id, paths));
 }
 
+/** Write the document out. Stays unsaved when the user keeps the signature. */
+async function writeDocument(path: string | null) {
+  const id = doc.value!.id;
+  const saved = await saveAsking(
+    (endSignature) => api.saveDocument(id, path, endSignature),
+    () =>
+      confirm(
+        "This file is digitally signed. Saving your changes means the signature will no longer be valid. Save anyway?",
+        { title: "PD-EZ", kind: "warning", okLabel: "Save anyway", cancelLabel: "Cancel" },
+      ),
+  );
+  if (!saved) return;
+  doc.value = saved;
+  dirty.value = false;
+}
+
 async function saveNow() {
   if (!doc.value || !dirty.value || busy.value) return;
   busy.value = true;
   try {
-    doc.value = await api.saveDocument(doc.value.id);
-    dirty.value = false;
+    await writeDocument(null);
   } catch (e) {
     error.value = String(e);
   } finally {
@@ -1674,8 +1692,7 @@ async function saveAs() {
   if (!target) return;
   busy.value = true;
   try {
-    doc.value = await api.saveDocument(doc.value.id, target);
-    dirty.value = false;
+    await writeDocument(target);
   } catch (e) {
     error.value = String(e);
   } finally {
@@ -1684,11 +1701,14 @@ async function saveAs() {
 }
 
 /** Window close: text still in an open box is work too. */
-async function commitTyping(): Promise<boolean> {
-  await submitNote();
-  const field = await submitFieldEditor();
-  const object = await submitObjEditor();
-  return field && object;
+function commitTyping(): Promise<string | null> {
+  const field = fieldEditor.value;
+  const object = objEditor.value;
+  return applyDrafts([
+    { apply: submitNote, restore: () => {} }, // puts its own text back
+    { apply: submitFieldEditor, restore: () => (fieldEditor.value = field) },
+    { apply: submitObjEditor, restore: () => (objEditor.value = object) },
+  ]);
 }
 
 const openWork: OpenWork = {

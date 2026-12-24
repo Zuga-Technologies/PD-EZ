@@ -283,6 +283,8 @@ pub enum PdfRequest {
     Save {
         id: u32,
         path: Option<PathBuf>,
+        /// The user agreed that saving ends the file's digital signature.
+        end_signature: bool,
         reply: Sender<Result<DocInfo, String>>,
     },
     /// OCR every page (Tesseract): pages are rasterized at the given DPI and
@@ -505,6 +507,26 @@ struct OpenDoc {
     /// Password the user wants on saved files (Protect dialog). None =
     /// save unencrypted (decrypting the snapshot if needed).
     save_password: Option<String>,
+    /// Changed since it was opened or saved. Set by `edit`; while it is false,
+    /// saving copies the file instead of rebuilding it.
+    edited: bool,
+    /// The file carries a digital signature that rebuilding it would end.
+    signed: bool,
+    /// Hash of the file as it was opened or last written.
+    on_disk: [u8; 32],
+}
+
+/// The document, about to be changed. Every change must come through here:
+/// saving an unmarked document writes the old file again.
+fn edit(docs: &mut HashMap<u32, OpenDoc>, id: u32) -> Result<&mut OpenDoc, String> {
+    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    entry.edited = true;
+    Ok(entry)
+}
+
+fn hash(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
 }
 
 pub struct PdfWorkerHandle {
@@ -629,7 +651,10 @@ pub fn spawn(resource_dir: Option<PathBuf>) -> PdfWorkerHandle {
                         let result = reorder_pages(pdfium, &mut docs, id, &order);
                         let _ = reply.send(result);
                     }
-                    PdfRequest::Save { id, path, reply } => {
+                    PdfRequest::Save { id, path, end_signature, reply } => {
+                        if let (true, Some(entry)) = (end_signature, docs.get_mut(&id)) {
+                            entry.signed = false;
+                        }
                         let result = save_doc(pdfium, &mut docs, id, path, qpdf.as_deref());
                         let _ = reply.send(result);
                     }
@@ -655,14 +680,7 @@ pub fn spawn(resource_dir: Option<PathBuf>) -> PdfWorkerHandle {
                         let _ = reply.send(add_header_footer(&mut docs, id, top, align, &template));
                     }
                     PdfRequest::SetDocumentPassword { id, password, reply } => {
-                        let result = docs
-                            .get_mut(&id)
-                            .ok_or("Document is not open".to_string())
-                            .map(|entry| {
-                                entry.save_password = password.filter(|p| !p.is_empty());
-                                make_info(id, entry)
-                            });
-                        let _ = reply.send(result);
+                        let _ = reply.send(set_password(&mut docs, id, password));
                     }
                     PdfRequest::ListPageObjects { id, page, reply } => {
                         let _ = reply.send(list_page_objects(&docs, id, page));
@@ -819,6 +837,7 @@ fn open_doc(
     password: Option<String>,
 ) -> Result<DocInfo, String> {
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not read file: {e}"))?;
+    let (on_disk, signed) = (hash(&bytes), crate::sign::is_signed(&bytes));
     // Give AP-less markup annotations real appearance streams before pdfium
     // sees the bytes — highlights then render natively (encrypted bytes pass
     // through and get fixed on the decrypted save path instead).
@@ -836,6 +855,9 @@ fn open_doc(
         doc_password: password.clone(),
         save_password: password,
         session_highlights: Default::default(),
+        edited: false,
+        signed,
+        on_disk,
     };
     let info = make_info(id, &entry);
     docs.insert(id, entry);
@@ -1071,7 +1093,7 @@ fn rotate_pages(
     indices: &[u16],
     quarter_turns: i8,
 ) -> Result<DocInfo, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     for &index in indices {
         let mut page = entry
             .doc
@@ -1089,7 +1111,7 @@ fn delete_pages(
     id: u32,
     mut indices: Vec<u16>,
 ) -> Result<DocInfo, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     if indices.len() >= entry.doc.pages().len() as usize {
         return Err("Cannot delete every page — a PDF needs at least one".to_string());
     }
@@ -1121,7 +1143,7 @@ fn reorder_pages(
     id: u32,
     order: &[u16],
 ) -> Result<DocInfo, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     let count = entry.doc.pages().len();
     {
         let mut check: Vec<u16> = order.to_vec();
@@ -1189,11 +1211,27 @@ fn reopen(
     Ok(doc)
 }
 
+fn set_password(
+    docs: &mut HashMap<u32, OpenDoc>,
+    id: u32,
+    password: Option<String>,
+) -> Result<DocInfo, String> {
+    let entry = edit(docs, id)?;
+    entry.save_password = password.filter(|p| !p.is_empty());
+    Ok(make_info(id, entry))
+}
+
+/// Tells the UI to ask before a save that ends the file's digital signature.
+const SIGNATURE_WILL_END: &str = "SIGNATURE_WILL_END";
+
 /// Save pipeline: snapshot → decrypt (if the in-memory doc carries load-time
 /// encryption) → write real appearance streams (ap.rs) → encrypt to the
 /// user's save password or keep plain → check it opens → put it in place of the
 /// old file (safe_write.rs). The fixed bytes become the in-memory doc, so it
 /// matches the file exactly.
+///
+/// A document nobody changed is copied byte for byte instead: a signature covers
+/// the exact bytes of the file, so rebuilding a signed file ends its signature.
 fn save_doc(
     pdfium: &'static Pdfium,
     docs: &mut HashMap<u32, OpenDoc>,
@@ -1201,10 +1239,24 @@ fn save_doc(
     path: Option<PathBuf>,
     qpdf: Option<&std::path::Path>,
 ) -> Result<DocInfo, String> {
-    let fixed = snapshot_plain_bytes(docs, id, qpdf)?;
     let entry = docs.get_mut(&id).ok_or("Document is not open")?;
     let target = path.unwrap_or_else(|| entry.path.clone());
     let page_count = entry.doc.pages().len();
+    if !entry.edited {
+        let unchanged = std::fs::read(&entry.path).ok().filter(|b| hash(b) == entry.on_disk);
+        if let Some(bytes) = unchanged {
+            crate::safe_write::write(&target, &bytes, |written| {
+                reopen(pdfium, written, entry.save_password.as_deref(), page_count).map(drop)
+            })?;
+            entry.path = target;
+            return Ok(make_info(id, entry));
+        }
+    }
+    if entry.signed {
+        return Err(SIGNATURE_WILL_END.to_string());
+    }
+    let fixed = snapshot_plain_bytes(docs, id, qpdf)?;
+    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
     let plain_doc = reopen(pdfium, fixed.clone(), None, page_count)?;
 
     let password = entry.save_password.as_deref();
@@ -1238,6 +1290,8 @@ fn save_doc(
         reopen(pdfium, written, password, page_count).map(drop)
     })?;
 
+    entry.edited = false;
+    entry.on_disk = hash(&output);
     // The in-memory doc now has the appearance streams too — session
     // highlights render natively instead of via compositing.
     entry.doc = plain_doc;
@@ -1261,7 +1315,7 @@ fn ocr_document(
 ) -> Result<DocInfo, String> {
     let tesseract = tesseract.ok_or("Tesseract OCR is not installed with this build")?;
     let tessdata = tesseract.parent().map(|d| d.join("tessdata"));
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     let dpi = dpi.clamp(150, 600);
     let stamp = std::process::id();
 
@@ -1554,6 +1608,7 @@ fn set_text_object(
         if text_obj.text() == text {
             return obj_infos(&entry.doc, page_index); // nothing to do, so keep the font
         }
+        entry.edited = true;
         let font_name = text_obj.font().name();
         let subset = font_name.len() > 7 && font_name.as_bytes()[6] == b'+';
         let bounds = object.bounds().map_err(|e| format!("Object bounds: {e}"))?;
@@ -1625,7 +1680,7 @@ fn delete_page_object(
     page_index: u16,
     index: u16,
 ) -> Result<Vec<ObjInfo>, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     {
         let mut page = entry
             .doc
@@ -1655,7 +1710,7 @@ fn add_watermark(
     opacity: u8,
     diagonal: bool,
 ) -> Result<DocInfo, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     if text.trim().is_empty() {
         return Err("Watermark text is empty".to_string());
     }
@@ -1703,7 +1758,7 @@ fn add_header_footer(
     const MARGIN: f32 = 28.0;
     const SIZE: f32 = 10.0;
 
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     if template.trim().is_empty() {
         return Err("Header/footer text is empty".to_string());
     }
@@ -1817,7 +1872,7 @@ fn set_form_field(
     index: u16,
     value: &str,
 ) -> Result<Vec<FieldInfo>, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     {
         let mut page = entry
             .doc
@@ -1909,7 +1964,7 @@ fn compress(
     qpdf: Option<&std::path::Path>,
 ) -> Result<CompressOutcome, String> {
     let qpdf = qpdf.ok_or("qpdf is not installed with this build")?;
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
 
     let stamp = std::process::id();
     let temp_in = std::env::temp_dir().join(format!("pdez-compress-in-{stamp}-{id}.pdf"));
@@ -1968,7 +2023,7 @@ fn merge_append(
     id: u32,
     paths: &[PathBuf],
 ) -> Result<DocInfo, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     // Open every file before adding any page: one bad file must not leave the
     // pages of the others behind.
     let mut others = Vec::with_capacity(paths.len());
@@ -2053,7 +2108,7 @@ fn add_highlight(
     top: f32,
     color: Rgba,
 ) -> Result<Vec<AnnotInfo>, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     {
         let mut page = entry
             .doc
@@ -2096,7 +2151,7 @@ fn add_note(
     contents: &str,
 ) -> Result<Vec<AnnotInfo>, String> {
     const NOTE_SIZE: f32 = 22.0;
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     {
         let mut page = entry
             .doc
@@ -2128,7 +2183,7 @@ fn add_ink(
     color: Rgba,
     width: f32,
 ) -> Result<Vec<AnnotInfo>, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     let ctx = {
         let page = entry
             .doc
@@ -2210,7 +2265,7 @@ fn delete_annotation(
     page_index: u16,
     index: u16,
 ) -> Result<Vec<AnnotInfo>, String> {
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     {
         let mut page = entry
             .doc
@@ -2295,7 +2350,7 @@ fn redact_regions(
         entry.session_highlights.clear();
         removed = counts;
     }
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
 
     // Collect the page objects the rects touch — counted by kind, so the
     // report can say what was actually deleted.
@@ -2675,7 +2730,7 @@ fn fix_accessibility(
     let plain = snapshot_plain_bytes(docs, id, qpdf)?;
     let fixed = crate::a11y::apply_fixes(&plain, fixes)?;
     let mut report = crate::a11y::check_bytes(&fixed)?;
-    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let entry = edit(docs, id)?;
     entry.doc = pdfium
         .load_pdf_from_byte_vec(fixed, None)
         .map_err(|e| format!("Repaired file failed to reopen: {e}"))?;
@@ -2774,6 +2829,9 @@ fn sign_document(
     entry.save_password = None;
     entry.session_highlights.clear();
     entry.path = out;
+    entry.edited = false;
+    entry.signed = true;
+    entry.on_disk = hash(&signed);
     Ok(make_info(id, entry))
 }
 
@@ -2802,6 +2860,8 @@ fn add_trusted_timestamp(
 
     let entry = docs.get_mut(&id).ok_or("Document is not open")?;
     entry.doc = stamped_doc;
+    entry.edited = false;
+    entry.on_disk = hash(&timestamped);
     Ok(make_info(id, entry))
 }
 
@@ -3361,7 +3421,7 @@ mod tests {
         assert!(!info.has_password);
 
         // Set password and save.
-        docs.get_mut(&info.id).unwrap().save_password = Some("hunter2".into());
+        set_password(&mut docs, info.id, Some("hunter2".into())).unwrap();
         let saved = save_doc(pdfium, &mut docs, info.id, None, Some(&qpdf)).unwrap();
         assert!(saved.has_password);
 
@@ -3378,7 +3438,7 @@ mod tests {
         assert!(reopened.has_password, "open password should stick for future saves");
 
         // Remove password, save, reopen without one.
-        docs.get_mut(&reopened.id).unwrap().save_password = None;
+        set_password(&mut docs, reopened.id, None).unwrap();
         save_doc(pdfium, &mut docs, reopened.id, None, Some(&qpdf)).unwrap();
         let plain = open_doc(pdfium, &mut docs, &mut next_id, tmp.clone(), None).unwrap();
         assert!(!plain.has_password);

@@ -94,8 +94,15 @@ async fn save_document(
     app: tauri::AppHandle,
     id: u32,
     path: Option<String>,
+    end_signature: bool,
 ) -> Result<DocInfo, String> {
-    engine_call(app, move |reply| PdfRequest::Save { id, path: path.map(PathBuf::from), reply }).await
+    engine_call(app, move |reply| PdfRequest::Save {
+        id,
+        path: path.map(PathBuf::from),
+        end_signature,
+        reply,
+    })
+    .await
 }
 
 #[tauri::command]

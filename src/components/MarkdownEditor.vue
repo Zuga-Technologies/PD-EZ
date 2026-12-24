@@ -168,7 +168,7 @@ const openWork: OpenWork = {
   name: () => title.value,
   busy: () => busy.value,
   dirty: () => dirty.value,
-  commit: async () => true, // typing goes straight into the document
+  commit: async () => null, // typing goes straight into the document
   save: saveNow,
 };
 defineExpose({ openWork });
