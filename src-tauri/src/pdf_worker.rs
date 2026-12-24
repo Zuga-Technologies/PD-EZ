@@ -3187,7 +3187,7 @@ mod tests {
             info.id,
             SignIdentity::Pfx { path: pfx.to_path_buf(), password: "test".to_string() },
             "Approved",
-            "Buga",
+            "Alex Sample",
             "",
             out.clone(),
             qpdf.as_deref(),
@@ -3413,19 +3413,19 @@ mod tests {
         assert_eq!(check.kind, "Checkbox");
         assert!(!check.checked);
 
-        set_form_field(&mut docs, info.id, 0, text.index, "Buga Delgado").unwrap();
+        set_form_field(&mut docs, info.id, 0, text.index, "Alex Sample").unwrap();
         let fields = set_form_field(&mut docs, info.id, 0, check.index, "true").unwrap();
         assert!(fields.iter().find(|f| f.name == "agree_terms").unwrap().checked);
         assert_eq!(
             fields.iter().find(|f| f.name == "full_name").unwrap().value,
-            "Buga Delgado"
+            "Alex Sample"
         );
 
         // Persist and reopen.
         save_doc(pdfium, &mut docs, info.id, None, None).unwrap();
         let reopened = open_doc(pdfium, &mut docs, &mut next_id, tmp.clone(), None).unwrap();
         let fields = list_form_fields(&docs, reopened.id, 0).unwrap();
-        assert_eq!(fields.iter().find(|f| f.name == "full_name").unwrap().value, "Buga Delgado");
+        assert_eq!(fields.iter().find(|f| f.name == "full_name").unwrap().value, "Alex Sample");
         assert!(fields.iter().find(|f| f.name == "agree_terms").unwrap().checked);
 
         let _ = std::fs::remove_file(tmp);
@@ -3644,7 +3644,7 @@ mod tests {
 
     /// Highlights placed on ROTATED pages land where the user pointed, both
     /// in-session (composite) and after save (AP stream). Regression for the
-    /// display-space vs page-space mismatch Buga caught in Edge.
+    /// display-space vs page-space mismatch first seen in Edge.
     #[test]
     fn rotated_page_highlight_placement() {
         let _guard = ENGINE_LOCK.lock().unwrap();
