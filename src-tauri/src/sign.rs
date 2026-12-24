@@ -92,15 +92,22 @@ where
 
     // ---- add the signature field, then serialize with placeholders ----
     let mut doc = Document::load_mem(&pdf).map_err(|e| format!("Could not read the PDF: {e}"))?;
-    add_signature_field(&mut doc, params)?;
+    if has_signature(&doc) {
+        return Err("This document already has a signature. Adding another one here would \
+            break it, so nothing was signed. To sign, start from an unsigned copy."
+            .to_string());
+    }
+    // Recognises our own placeholder: nothing already in the file holds its hash.
+    let marker = Sha256::digest(&pdf);
+    add_signature_field(&mut doc, params, &marker)?;
     let mut bytes = Vec::new();
     doc.save_to(&mut bytes).map_err(|e| format!("Could not write the PDF: {e}"))?;
 
     // ---- byte range = whole file minus the /Contents value ----
-    let (lt, gt) = find_contents_gap(&bytes)?; // positions of '<' and '>'
+    let (lt, gt) = find_contents_gap(&bytes, &marker)?; // positions of '<' and '>'
     let file_len = bytes.len();
     let range = [0i64, lt as i64, (gt + 1) as i64, (file_len - gt - 1) as i64];
-    patch_byte_range(&mut bytes, range)?;
+    patch_byte_range(&mut bytes[gt..], range)?; // written right after /Contents
 
     // ---- hash both signed regions (everything but the gap) ----
     let mut hasher = Sha256::new();
@@ -115,7 +122,8 @@ where
     if hex.len() > gap {
         return Err("Signature is larger than the reserved space".to_string());
     }
-    // Overwrite the zero-filled hex in place; trailing zeros stay as padding.
+    // Overwrite the placeholder in place, zeros as padding.
+    bytes[lt + 1..gt].fill(b'0');
     bytes[lt + 1..lt + 1 + hex.len()].copy_from_slice(hex.as_bytes());
     Ok(bytes)
 }
@@ -174,16 +182,66 @@ where
     ci.to_der().map_err(|_| "Could not encode the signature".to_string())
 }
 
+/// Does this file carry a digital signature that still fits it? A signature
+/// notes which bytes it covers: all but the gap holding the signature itself.
+/// Once a file is rebuilt, that note no longer points at a gap.
+pub fn is_signed(bytes: &[u8]) -> bool {
+    let key = b"/ByteRange";
+    let mut at = 0;
+    while let Some(found) = find(&bytes[at..], key) {
+        at += found + key.len();
+        let list: Vec<usize> = bytes[at..]
+            .split(|b| b.is_ascii_whitespace() || b"[]".contains(b))
+            .filter(|part| !part.is_empty())
+            .map_while(|part| std::str::from_utf8(part).ok()?.parse().ok())
+            .take(4)
+            .collect();
+        // Not a plain list of four: can't tell, so treat it as a signature.
+        let [_, before, after, _] = list[..] else { return true };
+        let gap = bytes.get(before..after).unwrap_or_default();
+        let hex = |b: &u8| b.is_ascii_hexdigit() || b.is_ascii_whitespace() || b"<>".contains(b);
+        if !gap.is_empty() && gap.iter().all(hex) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Any filled-in signature, whether or not it still fits the file.
+fn has_signature(doc: &Document) -> bool {
+    doc.objects.values().filter_map(|o| o.as_dict().ok()).any(|d| {
+        let value = d.get(b"V").ok().and_then(|o| o.as_dict().ok());
+        d.has(b"ByteRange") || value.is_some_and(|v| v.has(b"ByteRange"))
+    })
+}
+
+/// A name for the signature field that no field in the document has yet.
+fn free_field_name(doc: &Document) -> String {
+    let taken = |name: &str| {
+        doc.objects.values().filter_map(|o| o.as_dict().ok()).any(|d| {
+            d.get(b"T").and_then(|o| o.as_str()).is_ok_and(|t| t == name.as_bytes())
+        })
+    };
+    (1..).map(|n| format!("ZugaSignature{n}")).find(|name| !taken(name)).unwrap_or_default()
+}
+
 /// Build the signature dictionary + an invisible widget field and register it
 /// in the AcroForm.
-fn add_signature_field(doc: &mut Document, params: &SignParams) -> Result<(), String> {
-    // Signature dictionary. /Contents and /ByteRange are inserted first, but
-    // in-place patching keeps their lengths fixed so dict order is irrelevant.
+fn add_signature_field(
+    doc: &mut Document,
+    params: &SignParams,
+    marker: &[u8],
+) -> Result<(), String> {
+    // Signature dictionary. In-place patching keeps the lengths of /Contents
+    // and /ByteRange fixed; /ByteRange must come after /Contents.
+    let field_name = free_field_name(doc);
+    let mut contents = marker.to_vec();
+    contents.resize(CONTENTS_RESERVE, 0);
     let mut sig = Dictionary::new();
     sig.set("Type", Object::Name(b"Sig".to_vec()));
     sig.set("Filter", Object::Name(b"Adobe.PPKLite".to_vec()));
     sig.set("SubFilter", Object::Name(b"adbe.pkcs7.detached".to_vec()));
-    sig.set("Contents", Object::String(vec![0u8; CONTENTS_RESERVE], StringFormat::Hexadecimal));
+    sig.set("Contents", Object::String(contents, StringFormat::Hexadecimal));
     sig.set(
         "ByteRange",
         Object::Array(vec![
@@ -217,7 +275,7 @@ fn add_signature_field(doc: &mut Document, params: &SignParams) -> Result<(), St
     field.set("Type", Object::Name(b"Annot".to_vec()));
     field.set("Subtype", Object::Name(b"Widget".to_vec()));
     field.set("FT", Object::Name(b"Sig".to_vec()));
-    field.set("T", Object::String(b"ZugaSignature1".to_vec(), StringFormat::Literal));
+    field.set("T", Object::String(field_name.into_bytes(), StringFormat::Literal));
     field.set("V", Object::Reference(sig_id));
     field.set("F", Object::Integer(132)); // Print (4) | Locked (128)
     field.set("Rect", Object::Array(vec![Object::Real(0.0); 4]));
@@ -293,34 +351,17 @@ fn append_to_list(
     Ok(())
 }
 
-/// Positions of the `<` and `>` bounding the /Contents placeholder. Located by
-/// the long run of ASCII `0` the placeholder is made of — searching for the
-/// `/Contents` keyword would wrongly match a page's `/Contents` stream ref that
-/// every real PDF carries.
-fn find_contents_gap(bytes: &[u8]) -> Result<(usize, usize), String> {
-    const MIN_RUN: usize = 1024; // far longer than any incidental hex string
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'0' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i] == b'0' {
-            i += 1;
-        }
-        if i - start >= MIN_RUN {
-            let lt = start
-                .checked_sub(1)
-                .filter(|&p| bytes[p] == b'<')
-                .ok_or("Signature placeholder is not bracketed")?;
-            if bytes.get(i) == Some(&b'>') {
-                return Ok((lt, i));
-            }
-            return Err("Signature placeholder is not closed".to_string());
-        }
-    }
-    Err("No signature placeholder found in the serialized PDF".to_string())
+/// Positions of the `<` and `>` bounding the /Contents placeholder, which is the
+/// one hex string starting with `marker`.
+fn find_contents_gap(bytes: &[u8], marker: &[u8]) -> Result<(usize, usize), String> {
+    let start = format!("<{}", hex_lower(marker).to_uppercase());
+    let lt = find(bytes, start.as_bytes())
+        .ok_or("No signature placeholder found in the serialized PDF")?;
+    let gt = lt + bytes[lt..]
+        .iter()
+        .position(|&b| b == b'>')
+        .ok_or("Signature placeholder is not closed")?;
+    Ok((lt, gt))
 }
 
 /// Overwrite the fixed-width `/ByteRange [...]` placeholder with the real
@@ -698,6 +739,51 @@ mod tests {
             let form = out.dereference(out.catalog().unwrap().get(b"AcroForm").unwrap()).unwrap().1;
             assert_eq!(names(form.as_dict().unwrap().get(b"Fields").unwrap()), want, "fields: {label}");
         }
+    }
+
+    /// The placeholder for the new signature is found by what it is, not by
+    /// being the first long run of zeros, and its field gets a free name.
+    #[test]
+    fn signing_is_not_misled_by_zeros_or_a_taken_name() {
+        use lopdf::dictionary;
+        let mut doc = Document::load_mem(&minimal_pdf()).unwrap();
+        let taken = doc.add_object(dictionary! {
+            "FT" => "Sig", "T" => Object::string_literal("ZugaSignature1"),
+        });
+        let form = doc.add_object(dictionary! { "Fields" => vec![taken.into()] });
+        let catalog = doc.catalog_mut().unwrap();
+        catalog.set("AcroForm", form);
+        catalog.set("Zeros", Object::String(vec![0; 4096], StringFormat::Hexadecimal));
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let params =
+            SignParams { reason: String::new(), name: String::new(), location: String::new() };
+        let signed = sign_pdf(pdf, &make_test_pfx("zuga"), "zuga", &params).unwrap();
+        let out = Document::load_mem(&signed).unwrap();
+        let zeros = out.catalog().unwrap().get(b"Zeros").unwrap().as_str().unwrap();
+        assert!(zeros == [0; 4096], "the signature was written over other data");
+        super::test_support::verify_signed_pdf(&signed);
+        let mut names: Vec<_> = out
+            .objects
+            .values()
+            .filter_map(|o| o.as_dict().ok()?.get(b"T").ok()?.as_str().ok())
+            .collect();
+        names.sort();
+        assert_eq!(names, [&b"ZugaSignature1"[..], &b"ZugaSignature2"[..]]);
+    }
+
+    /// Signing rebuilds the file, which ends any signature already in it.
+    #[test]
+    fn a_second_signature_is_refused() {
+        let pfx = make_test_pfx("zuga");
+        let params =
+            SignParams { reason: String::new(), name: String::new(), location: String::new() };
+        let once = sign_pdf(minimal_pdf(), &pfx, "zuga", &params).unwrap();
+        assert!(is_signed(&once) && !is_signed(&minimal_pdf()));
+        assert!(!is_signed(&[b"%moved ", &once[..]].concat()), "the signature no longer fits");
+        let err = sign_pdf(once, &pfx, "zuga", &params).unwrap_err();
+        assert!(err.contains("already has a signature"), "{err}");
     }
 
     #[test]

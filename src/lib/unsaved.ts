@@ -37,7 +37,7 @@ export async function mayClose(work: OpenWork, ask: CloseQuestions): Promise<boo
 /** Why trusted time can't be added now, or null. It works on the signed file on disk. */
 export function timestampBlocked(dirty: boolean): string | null {
   return dirty
-    ? "This document has unsaved changes. Trusted time is added to the signed file on disk, so they would be lost. Reopen the signed file, or save your changes and sign again."
+    ? "This document has unsaved changes. Trusted time is added to the signed file on disk, so they would be lost. Reopen the signed file first. To keep your changes, make them in the unsigned original and sign that."
     : null;
 }
 
