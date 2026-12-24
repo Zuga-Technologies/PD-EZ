@@ -901,12 +901,7 @@ fn composite_highlights(
     if w_pts <= 0.0 || h_pts <= 0.0 {
         return;
     }
-    let rotation = page.rotation().unwrap_or(PdfPageRenderRotation::None);
-    // width()/height() already reflect /Rotate; bounds are in UNROTATED space.
-    let (uw, uh) = match rotation {
-        PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270 => (h_pts, w_pts),
-        _ => (w_pts, h_pts),
-    };
+    let ctx = space_ctx(page);
     let scale = image.width() as f32 / w_pts;
 
     for (i, annot) in page.annotations().iter().enumerate() {
@@ -921,14 +916,10 @@ fn composite_highlights(
         let color = PdfColor::new(255, 220, 60, 255);
         let alpha = 0.45;
 
-        // Map unrotated PDF-space corners into bitmap pixels.
+        // Map page-space corners into bitmap pixels (top-left origin).
         let map = |x: f32, y: f32| -> (f32, f32) {
-            match rotation {
-                PdfPageRenderRotation::None => (x * scale, (uh - y) * scale),
-                PdfPageRenderRotation::Degrees90 => (y * scale, x * scale),
-                PdfPageRenderRotation::Degrees180 => ((uw - x) * scale, y * scale),
-                PdfPageRenderRotation::Degrees270 => ((uh - y) * scale, (uw - x) * scale),
-            }
+            let (dx, dy) = point_to_display(ctx, x, y);
+            (dx * scale, (h_pts - dy) * scale)
         };
         let (u1, v1) = map(bounds.left().value, bounds.bottom().value);
         let (u2, v2) = map(bounds.right().value, bounds.top().value);
@@ -955,17 +946,30 @@ fn page_text(docs: &HashMap<u32, OpenDoc>, id: u32, index: u16) -> Result<String
         .pages()
         .get(index.into())
         .map_err(|e| format!("Page {index} not found: {e}"))?;
-    let text = page.text().map_err(|e| format!("Text extraction failed: {e}"))?;
-    Ok(text.all())
+    visible_text(&page).map_err(|e| format!("Text extraction failed: {e}"))
 }
 
-/// Display space (what the UI sees: the rendered, rotated page with a
-/// bottom-left origin) vs page space (unrotated coordinates annotations and
-/// objects are stored in). All coordinate-carrying APIs speak DISPLAY space;
+/// All text on the visible page. Not `text().all()`: that one reads an area
+/// starting at 0,0 and misses text on cropped and rotated pages.
+fn visible_text(page: &PdfPage) -> Result<String, PdfiumError> {
+    let text = page.text()?;
+    Ok(match page.boundaries().bounding() {
+        Ok(visible) => text.inside_rect(visible.bounds),
+        Err(_) => text.all(),
+    })
+}
+
+/// Display space (what the UI sees: the rendered, cropped, rotated page with a
+/// bottom-left origin) vs page space (unrotated, uncropped coordinates
+/// annotations and objects are stored in). All coordinate-carrying APIs speak DISPLAY space;
 /// these helpers convert at the engine boundary.
 #[derive(Clone, Copy)]
 struct SpaceCtx {
     turns: i8,
+    /// Bottom-left corner of the visible page in page space: not 0,0 when the
+    /// page is cropped or its media box starts elsewhere.
+    ox: f32,
+    oy: f32,
     /// Unrotated page dims in points.
     uw: f32,
     uh: f32,
@@ -979,10 +983,18 @@ fn space_ctx(page: &PdfPage) -> SpaceCtx {
     } else {
         (page.width().value, page.height().value)
     };
-    SpaceCtx { turns, uw, uh }
+    // PDFium's bounding box is the crop box cut to the media box, inherited
+    // values included: the same box it sizes and renders the page by.
+    let (ox, oy) = page
+        .boundaries()
+        .bounding()
+        .map(|b| (b.bounds.left().value, b.bounds.bottom().value))
+        .unwrap_or((0.0, 0.0));
+    SpaceCtx { turns, ox, oy, uw, uh }
 }
 
 fn point_to_display(c: SpaceCtx, x: f32, y: f32) -> (f32, f32) {
+    let (x, y) = (x - c.ox, y - c.oy);
     match c.turns.rem_euclid(4) {
         1 => (y, c.uw - x),
         2 => (c.uw - x, c.uh - y),
@@ -992,12 +1004,13 @@ fn point_to_display(c: SpaceCtx, x: f32, y: f32) -> (f32, f32) {
 }
 
 fn point_to_page(c: SpaceCtx, dx: f32, dy: f32) -> (f32, f32) {
-    match c.turns.rem_euclid(4) {
+    let (x, y) = match c.turns.rem_euclid(4) {
         1 => (c.uw - dy, dx),
         2 => (c.uw - dx, c.uh - dy),
         3 => (dy, c.uh - dx),
         _ => (dx, dy),
-    }
+    };
+    (x + c.ox, y + c.oy)
 }
 
 /// (left, bottom, right, top) page space → display space.
@@ -1353,8 +1366,8 @@ fn export_text(docs: &HashMap<u32, OpenDoc>, id: u32, path: &std::path::Path) ->
     let mut out = String::new();
     let count = entry.doc.pages().len();
     for page in entry.doc.pages().iter() {
-        if let Ok(text) = page.text() {
-            out.push_str(&text.all());
+        if let Ok(text) = visible_text(&page) {
+            out.push_str(&text);
             out.push_str("\n\n");
         }
     }
@@ -1382,7 +1395,7 @@ fn compare_documents(
         .map_err(|e| format!("Could not open the other PDF: {e}"))?;
 
     let page_text = |doc: &PdfDocument<'static>| -> Vec<String> {
-        doc.pages().iter().map(|p| p.text().map(|t| t.all()).unwrap_or_default()).collect()
+        doc.pages().iter().map(|p| visible_text(&p).unwrap_or_default()).collect()
     };
     let a_pages = page_text(&entry.doc);
     let b_pages = page_text(&other);
