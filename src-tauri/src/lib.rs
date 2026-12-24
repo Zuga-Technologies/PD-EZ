@@ -2,6 +2,7 @@ mod a11y;
 mod ap;
 mod license;
 mod pdf_worker;
+mod safe_write;
 mod settings;
 mod sign;
 mod timestamp;
@@ -457,7 +458,7 @@ fn read_text_file(path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn write_text_file(path: String, contents: String) -> Result<(), String> {
-    std::fs::write(&path, contents).map_err(|e| e.to_string())
+    safe_write::write(std::path::Path::new(&path), contents.as_bytes(), |_| Ok(()))
 }
 
 /// Base64-encoded file bytes, for embedding images the Markdown editor inserts

@@ -1138,10 +1138,29 @@ fn run_qpdf(cmd: &mut std::process::Command) -> Result<(), String> {
     Ok(())
 }
 
+/// Open bytes that are about to become, or just became, the user's file, and
+/// check every page is there.
+fn reopen(
+    pdfium: &'static Pdfium,
+    bytes: Vec<u8>,
+    password: Option<&str>,
+    page_count: PdfPageIndex,
+) -> Result<PdfDocument<'static>, String> {
+    let doc = pdfium
+        .load_pdf_from_byte_vec(bytes, password)
+        .map_err(|e| format!("The new file does not open: {e}"))?;
+    let found = doc.pages().len();
+    if found != page_count {
+        return Err(format!("The new file has {found} pages instead of {page_count}"));
+    }
+    Ok(doc)
+}
+
 /// Save pipeline: snapshot → decrypt (if the in-memory doc carries load-time
 /// encryption) → write real appearance streams (ap.rs) → encrypt to the
-/// user's save password or write plain → reload the fixed bytes so the
-/// in-memory doc matches the file exactly.
+/// user's save password or keep plain → check it opens → put it in place of the
+/// old file (safe_write.rs). The fixed bytes become the in-memory doc, so it
+/// matches the file exactly.
 fn save_doc(
     pdfium: &'static Pdfium,
     docs: &mut HashMap<u32, OpenDoc>,
@@ -1149,43 +1168,20 @@ fn save_doc(
     path: Option<PathBuf>,
     qpdf: Option<&std::path::Path>,
 ) -> Result<DocInfo, String> {
+    let fixed = snapshot_plain_bytes(docs, id, qpdf)?;
     let entry = docs.get_mut(&id).ok_or("Document is not open")?;
     let target = path.unwrap_or_else(|| entry.path.clone());
-    let stamp = std::process::id();
+    let page_count = entry.doc.pages().len();
+    let plain_doc = reopen(pdfium, fixed.clone(), None, page_count)?;
 
-    let temp1 = std::env::temp_dir().join(format!("pdez-save-a-{stamp}-{id}.pdf"));
-    entry.doc.save_to_file(&temp1).map_err(|e| format!("Save failed: {e}"))?;
-
-    let plain_bytes = if let Some(old) = &entry.doc_password {
-        let qpdf = qpdf.ok_or("qpdf is not installed — cannot save an encrypted PDF")?;
-        let temp2 = std::env::temp_dir().join(format!("pdez-save-b-{stamp}-{id}.pdf"));
-        let result = run_qpdf(
-            std::process::Command::new(qpdf)
-                .arg(format!("--password={old}"))
-                .arg("--decrypt")
-                .arg(&temp1)
-                .arg(&temp2),
-        );
-        let bytes = result.and_then(|_| {
-            std::fs::read(&temp2).map_err(|e| format!("Save failed: {e}"))
-        });
-        let _ = std::fs::remove_file(&temp2);
-        bytes
-    } else {
-        std::fs::read(&temp1).map_err(|e| format!("Save failed: {e}"))
-    };
-    let _ = std::fs::remove_file(&temp1);
-    let plain_bytes = plain_bytes?;
-
-    let fixed = crate::ap::fix_appearance_streams(plain_bytes);
-
-    match &entry.save_password {
-        None => {
-            std::fs::write(&target, &fixed).map_err(|e| format!("Save failed: {e}"))?;
-        }
+    let password = entry.save_password.as_deref();
+    let output = match password {
+        None => fixed,
         Some(pw) => {
             let qpdf = qpdf.ok_or("qpdf is not installed — cannot save with a password")?;
+            let stamp = std::process::id();
             let temp3 = std::env::temp_dir().join(format!("pdez-save-c-{stamp}-{id}.pdf"));
+            let temp4 = std::env::temp_dir().join(format!("pdez-save-d-{stamp}-{id}.pdf"));
             std::fs::write(&temp3, &fixed).map_err(|e| format!("Save failed: {e}"))?;
             let result = run_qpdf(
                 std::process::Command::new(qpdf)
@@ -1195,18 +1191,23 @@ fn save_doc(
                     .arg("256")
                     .arg("--")
                     .arg(&temp3)
-                    .arg(&target),
+                    .arg(&temp4),
             );
             let _ = std::fs::remove_file(&temp3);
-            result?;
+            let encrypted = result.and_then(|_| {
+                std::fs::read(&temp4).map_err(|e| format!("Save failed: {e}"))
+            });
+            let _ = std::fs::remove_file(&temp4);
+            encrypted?
         }
-    }
+    };
+    crate::safe_write::write(&target, &output, |written| {
+        reopen(pdfium, written, password, page_count).map(drop)
+    })?;
 
-    // Reload so the in-memory doc has the appearance streams too — session
-    // highlights now render natively instead of via compositing.
-    entry.doc = pdfium
-        .load_pdf_from_byte_vec(fixed, None)
-        .map_err(|e| format!("Saved file failed to reload: {e}"))?;
+    // The in-memory doc now has the appearance streams too — session
+    // highlights render natively instead of via compositing.
+    entry.doc = plain_doc;
     entry.doc_password = None;
     entry.session_highlights.clear();
     entry.path = target;
@@ -1357,7 +1358,7 @@ fn export_text(docs: &HashMap<u32, OpenDoc>, id: u32, path: &std::path::Path) ->
             out.push_str("\n\n");
         }
     }
-    std::fs::write(path, out).map_err(|e| format!("Could not write file: {e}"))?;
+    crate::safe_write::write(path, out.as_bytes(), |_| Ok(()))?;
     Ok(count as u16)
 }
 
@@ -1438,8 +1439,9 @@ fn images_to_pdf(
             .add_image_object(object)
             .map_err(|e| format!("Could not place {name}: {e}"))?;
     }
-    doc.save_to_file(out).map_err(|e| format!("Could not save PDF: {e}"))?;
-    Ok(())
+    let bytes = doc.save_to_bytes().map_err(|e| format!("Could not save PDF: {e}"))?;
+    let page_count = doc.pages().len();
+    crate::safe_write::write(out, &bytes, |written| reopen(pdfium, written, None, page_count).map(drop))
 }
 
 // ---- object-level editing (edit text & images) ----
@@ -2590,8 +2592,8 @@ fn fix_accessibility(
 
 // ---- signing ----
 
-/// The current document as plain (decrypted, appearance-fixed) bytes — the same
-/// pipeline `save_doc` runs before it optionally re-encrypts.
+/// The current document as plain (decrypted, appearance-fixed) bytes: the start
+/// of saving, signing, redaction and the accessibility check.
 fn snapshot_plain_bytes(
     docs: &mut HashMap<u32, OpenDoc>,
     id: u32,
@@ -2603,7 +2605,7 @@ fn snapshot_plain_bytes(
     entry.doc.save_to_file(&temp1).map_err(|e| format!("Snapshot failed: {e}"))?;
 
     let plain = if let Some(old) = &entry.doc_password {
-        let qpdf = qpdf.ok_or("qpdf is not installed — cannot sign an encrypted PDF")?;
+        let qpdf = qpdf.ok_or("qpdf is not installed — cannot work with an encrypted PDF")?;
         let temp2 = std::env::temp_dir().join(format!("pdez-sign-b-{stamp}-{id}.pdf"));
         let result = run_qpdf(
             std::process::Command::new(qpdf)
@@ -2662,12 +2664,14 @@ fn sign_document(
             crate::sign::sign_pdf_windows_store(plain, &thumbprint, &params)?
         }
     };
-    std::fs::write(&out, &signed).map_err(|e| format!("Could not write the signed PDF: {e}"))?;
-
     let entry = docs.get_mut(&id).ok_or("Document is not open")?;
-    entry.doc = pdfium
-        .load_pdf_from_byte_vec(signed, None)
-        .map_err(|e| format!("Signed file failed to reload: {e}"))?;
+    let page_count = entry.doc.pages().len();
+    let signed_doc = reopen(pdfium, signed.clone(), None, page_count)?;
+    crate::safe_write::write(&out, &signed, |written| {
+        reopen(pdfium, written, None, page_count).map(drop)
+    })?;
+
+    entry.doc = signed_doc;
     entry.doc_password = None;
     entry.save_password = None;
     entry.session_highlights.clear();
@@ -2689,14 +2693,23 @@ fn add_trusted_timestamp(
     let path = entry.path.clone();
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not read the signed PDF: {e}"))?;
     let timestamped = crate::timestamp::add_trusted_timestamp(bytes, tsa_url)?;
-    std::fs::write(&path, &timestamped).map_err(|e| format!("Could not write the timestamped PDF: {e}"))?;
+    // The page count comes from the signed file, not from the open document.
+    let stamped_doc = pdfium
+        .load_pdf_from_byte_vec(timestamped.clone(), None)
+        .map_err(|e| format!("Timestamped file failed to reload: {e}"))?;
+    let page_count = stamped_doc.pages().len();
+    crate::safe_write::write(&path, &timestamped, |written| {
+        reopen(pdfium, written, None, page_count).map(drop)
+    })?;
 
     let entry = docs.get_mut(&id).ok_or("Document is not open")?;
-    entry.doc = pdfium
-        .load_pdf_from_byte_vec(timestamped, None)
-        .map_err(|e| format!("Timestamped file failed to reload: {e}"))?;
+    entry.doc = stamped_doc;
     Ok(make_info(id, entry))
 }
+
+#[cfg(test)]
+#[path = "pdf_worker_safety_tests.rs"]
+mod safety_tests;
 
 #[cfg(test)]
 mod tests {
