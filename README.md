@@ -84,7 +84,9 @@ wrong. Notes, links and form fields that touch a box go too, with their stored
 values and drawn appearances. A field that also appears on another page loses its
 value there as well, because both places show the same stored value. Removed
 pictures and blocks of content are erased from the file, along with the page's
-stored preview and private program data. If the same picture is also shown
+stored preview and private program data. All hidden text for screen readers on a
+redacted page goes as well, because it can repeat the removed words; the report
+says so when that happens. If the same picture is also shown
 somewhere else, it stays there and the report names the page. The report also
 names what it could not check, and says "Verified" only when nothing is on
 either list.

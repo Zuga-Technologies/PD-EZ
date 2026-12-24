@@ -114,6 +114,7 @@ interface RedactReport {
   removedNotes: number;
   removedLinks: number;
   removedFields: number;
+  removedDescriptions: number;
   pages: number;
   verify: RedactVerification | null;
   verifyError: string | null;
@@ -361,6 +362,7 @@ async function applyRedactions() {
     let removedNotes = 0;
     let removedLinks = 0;
     let removedFields = 0;
+    let removedDescriptions = 0;
     for (const [page, rects] of byPage) {
       const out = await api.redactRegions(
         doc.value.id,
@@ -373,6 +375,7 @@ async function applyRedactions() {
       removedNotes += out.removed_notes;
       removedLinks += out.removed_links;
       removedFields += out.removed_fields;
+      removedDescriptions += out.removed_descriptions;
       dirty.value = true; // even if a later page fails
       pendingRedactions.value = pendingRedactions.value.filter((r) => r.page !== page);
     }
@@ -396,6 +399,7 @@ async function applyRedactions() {
       removedNotes,
       removedLinks,
       removedFields,
+      removedDescriptions,
       pages: byPage.size,
       verify,
       verifyError,
@@ -2036,6 +2040,9 @@ onBeforeUnmount(() => {
           {{ redactReport.removedImages }} image(s), {{ redactReport.removedNotes }} note(s) or mark(s),
           {{ redactReport.removedLinks }} link(s), {{ redactReport.removedFields }} form field(s),
           {{ redactReport.removedOther }} other.
+        </p>
+        <p v-if="redactReport.removedDescriptions" class="protect-hint">
+          The hidden text for screen readers was removed from the redacted page(s) too.
         </p>
 
         <template v-if="redactReport.verify">

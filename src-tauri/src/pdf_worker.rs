@@ -124,6 +124,8 @@ pub struct RedactOutcome {
     pub removed_notes: u32,
     pub removed_links: u32,
     pub removed_fields: u32,
+    /// Texts for screen readers taken off the page.
+    pub removed_descriptions: u32,
 }
 
 /// An applied redaction region to re-check, in display space.
@@ -2331,6 +2333,7 @@ fn redact_regions(
             removed_notes: 0,
             removed_links: 0,
             removed_fields: 0,
+            removed_descriptions: 0,
         });
     }
 
@@ -2385,6 +2388,7 @@ fn redact_regions(
         removed_notes: removed.notes,
         removed_links: removed.links,
         removed_fields: removed.fields,
+        removed_descriptions: removed.descriptions,
     })
 }
 

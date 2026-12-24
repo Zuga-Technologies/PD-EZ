@@ -126,6 +126,8 @@ export interface RedactOutcome {
   removed_notes: number;
   removed_links: number;
   removed_fields: number;
+  /** Texts for screen readers taken off the page. */
+  removed_descriptions: number;
 }
 
 export interface VerifyRegion extends RedactRect {

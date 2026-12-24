@@ -25,8 +25,10 @@ fn rect(l: i64, b: i64, r: i64, t: i64) -> Object {
 
 fn holds(haystack: &[u8], word: &str) -> bool {
     let wide: Vec<u8> = word.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
-    let has = |n: &[u8]| haystack.windows(n.len()).any(|w| w == n);
-    has(word.as_bytes()) || has(&wide)
+    let has = |n: &[u8]| haystack.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    let hex = |n: &[u8]| n.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let in_any_form = |n: &[u8]| has(n) || has(hex(n).as_bytes());
+    in_any_form(word.as_bytes()) || in_any_form(&wide)
 }
 
 /// Is `word` anywhere in the file: raw bytes, every string of every object
@@ -283,7 +285,7 @@ fn verification_covers_notes_links_and_fields() {
     );
     let _ = std::fs::remove_file(path);
 
-    // A note with no position, and a description of page content in words.
+    // A note with no position, and a description that names no page.
     let mut f = fixture(&[&page_line(72, 700, "KEEPTEXT")]);
     let lost = f.doc.add_object(dictionary! {
         "Type" => "Annot", "Subtype" => "Text", "Contents" => text("where am I"),
@@ -291,7 +293,7 @@ fn verification_covers_notes_links_and_fields() {
     f.doc.get_dictionary_mut(f.page_ids[0]).unwrap().set("Annots", vec![Object::from(lost)]);
     let root = f.doc.new_object_id();
     let elem = f.doc.add_object(dictionary! {
-        "Type" => "StructElem", "S" => "Figure", "P" => root, "Pg" => f.page_ids[0],
+        "Type" => "StructElem", "S" => "Figure", "P" => root,
         "Alt" => text("a photo of someone"), "K" => 0,
     });
     f.doc.objects.insert(root, dictionary! { "Type" => "StructTreeRoot", "K" => elem }.into());
@@ -904,4 +906,396 @@ fn redacting_one_page_leaves_the_others_as_they_were() {
         compared += before.len();
     }
     assert!(compared >= 3);
+}
+
+/// One reading text can cover words inside and outside the box. The words that
+/// stay must not keep the whole of it, wherever it is written.
+#[test]
+fn reading_text_leaves_the_redacted_page() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let keep = page_line(72, 700, "KEEPTEXT");
+    let span = |open: &str| format!("{open}\n{}{keep}EMC\n", page_line(100, 500, "hidden"));
+    let one = span("/Span <</ActualText (SECRETINLINE) /Lang (en) >> BDC")
+        + &span("/Figure <</MCID 0 /Alt <FEFF005300450043005200450054> /E(SECRET\\)E)>> BDC")
+        + &span("/Span /MC0 BDC")
+        + "BI /W 1 /H 1 /BPC 8 /CS /G ID \x28 EI\n"
+        + "/Point <</ActualText (SECRETPOINT)>> DP\n/FmStay Do\n";
+    let two = format!("/Span <</ActualText (KEEPINLINE)>> BDC\n{keep}EMC\n/Span /MC1 BDC\n{keep}EMC\n");
+    let mut f = fixture(&[&one, &two]);
+    let d = &mut f.doc;
+    let stay = d.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "BBox" => rect(0, 0, 100, 40),
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 400.into(), 100.into()],
+        },
+        b"/Span <</ActualText (SECRETINFORM)>> BDC 0 0 10 10 re f EMC".to_vec(),
+    ));
+    let named = d.add_object(dictionary! { "ActualText" => text("SECRETNAMED"), "MCID" => 1 });
+    let lists = d
+        .get_dictionary_mut(f.page_ids[0])
+        .and_then(|p| p.get_mut(b"Resources"))
+        .and_then(|r| r.as_dict_mut())
+        .unwrap();
+    lists.set("XObject", dictionary! { "FmStay" => stay });
+    // Shared by both pages: page 2 uses one entry, nobody uses the last.
+    lists.set("Properties", dictionary! {
+        "MC0" => named,
+        "MC1" => dictionary! { "ActualText" => text("KEEPNAMED") },
+        "MC2" => dictionary! { "Alt" => text("SECRETUNUSED") },
+    });
+    let lists = lists.clone();
+    let lists = d.add_object(lists);
+    for p in &f.page_ids {
+        d.get_dictionary_mut(*p).unwrap().set("Resources", lists);
+    }
+
+    // Document > (section on page 1 > figure, figure on page 2).
+    let (root, top, section) = (d.new_object_id(), d.new_object_id(), d.new_object_id());
+    let figure = d.add_object(dictionary! {
+        "Type" => "StructElem", "S" => "Figure", "P" => section,
+        "Alt" => text("SECRETFIGURE"), "T" => text("SECRETTITLE"),
+        "K" => vec![dictionary! { "Type" => "MCR", "Pg" => f.page_ids[0], "MCID" => 0 }.into()],
+    });
+    let other = d.add_object(dictionary! {
+        "Type" => "StructElem", "S" => "Figure", "P" => top, "Pg" => f.page_ids[1],
+        "Alt" => text("KEEPFIGURE"), "K" => 0,
+    });
+    let inline = dictionary! {
+        "Type" => "StructElem", "S" => "Span", "P" => section, "Pg" => f.page_ids[0],
+        "E" => text("SECRETEXPANSION"), "K" => 1,
+    };
+    d.objects.insert(section, dictionary! {
+        "Type" => "StructElem", "S" => "Sect", "P" => top, "ActualText" => text("SECRETSECTION"),
+        "K" => vec![figure.into(), inline.into()],
+    }.into());
+    d.objects.insert(top, dictionary! {
+        "Type" => "StructElem", "S" => "Document", "P" => root, "Alt" => text("SECRETDOCUMENT"),
+        "K" => vec![section.into(), other.into()],
+    }.into());
+    d.objects.insert(root, dictionary! { "Type" => "StructTreeRoot", "K" => top }.into());
+    d.get_dictionary_mut(f.catalog_id).unwrap().set("StructTreeRoot", root);
+
+    let path = write_temp(f.doc, "reading-text");
+    let mut docs = HashMap::new();
+    let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+    assert!(verify(&mut docs, info.id).unchecked.descriptions > 0);
+    let out = redact(pdfium, &mut docs, info.id, 0, BOX);
+    // 4 on the page, 1 in the form, 2 in the list, 4 in the tags.
+    assert_eq!(out.removed_descriptions, 11);
+    let u = verify(&mut docs, info.id).unchecked;
+    assert_eq!((u.descriptions, u.unreadable_pages), (0, vec![]));
+    save(pdfium, &mut docs, info.id, None);
+    let after = std::fs::read(&path).unwrap();
+    let words = [
+        "SECRETINLINE", "SECRET\\)E", "SECRETPOINT", "SECRETINFORM", "SECRETNAMED", "SECRETFIGURE",
+        "SECRETTITLE", "SECRETEXPANSION", "SECRETSECTION", "SECRETDOCUMENT", "SECRET",
+    ];
+    let left: Vec<_> = words.iter().filter(|w| file_holds(&after, w)).collect();
+    assert!(left.is_empty(), "still in the file: {left:?}");
+    for word in ["KEEPINLINE", "KEEPFIGURE", "KEEPNAMED"] {
+        assert!(file_holds(&after, word), "{word} belongs to page 2");
+    }
+    assert!(page_text(&docs, info.id, 0).unwrap().contains("KEEPTEXT"));
+    let _ = std::fs::remove_file(path);
+}
+
+/// The one test that has to hold whatever else changes: the same word in every
+/// place redaction handles, and nowhere in the saved file afterwards.
+#[test]
+fn a_secret_in_every_place_is_nowhere_in_the_saved_file() {
+    const WORD: &str = "SECRETWORD";
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    for lists_shared in [false, true] {
+        let mut doc = annotated_form(true);
+        let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+        let d = &mut doc;
+        // Notes, pop-ups, replies, links, fields, their looks, XFA and tags.
+        fn rename(o: &mut Object) {
+            let swap = |s: &mut Vec<u8>| {
+                if holds(s, "SECRET") {
+                    let wide = s.starts_with(&[0xFE, 0xFF]);
+                    *s = if wide {
+                        utf16(WORD).as_str().unwrap().to_vec()
+                    } else {
+                        let at = s.windows(6).position(|w| w == b"SECRET").unwrap();
+                        let end = s[at..].iter().position(|b| !b.is_ascii_alphanumeric()).map_or(s.len(), |e| at + e);
+                        [&s[..at], WORD.as_bytes(), &s[end..]].concat()
+                    };
+                }
+            };
+            match o {
+                Object::String(s, _) => swap(s),
+                Object::Array(a) => a.iter_mut().for_each(rename),
+                Object::Dictionary(d) => d.iter_mut().for_each(|(_, o)| rename(o)),
+                Object::Stream(s) => {
+                    s.dict.iter_mut().for_each(|(_, o)| rename(o));
+                    let mut body = s.content.clone();
+                    swap(&mut body);
+                    s.set_content(body);
+                }
+                _ => {}
+            }
+        }
+        d.objects.values_mut().for_each(rename);
+
+        let packed = |dict: lopdf::Dictionary, body: String| {
+            let mut s = Stream::new(dict, (body + &" ".repeat(400)).into_bytes());
+            s.compress().unwrap();
+            s
+        };
+        let gray = |extra: Option<(&str, Object)>| {
+            let mut dict = dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 20, "Height" => 20,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+            };
+            if let Some((key, value)) = extra {
+                dict.set(key, value);
+            }
+            packed(dict, WORD.repeat(40))
+        };
+        let font = d
+            .objects
+            .iter()
+            .find(|(_, o)| o.as_dict().is_ok_and(|d| d.has(b"BaseFont")))
+            .map(|(&id, _)| id)
+            .unwrap();
+        let fonts = || dictionary! { "F1" => font };
+        let form = |more: lopdf::Dictionary, x: i64, y: i64, body: String| {
+            let mut dict = dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => rect(0, 0, 100, 40),
+                "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()],
+            };
+            dict.extend(&more);
+            packed(dict, body)
+        };
+        let word = page_line(5, 5, WORD);
+        let mask = d.add_object(gray(None));
+        let image = d.add_object(gray(Some(("SMask", mask.into()))));
+        let inner = d.add_object(form(
+            dictionary! { "Resources" => dictionary! { "Font" => fonts() } }, 0, 0, word.clone(),
+        ));
+        let outer = d.add_object(form(
+            dictionary! { "Resources" => dictionary! {
+                "Font" => fonts(), "XObject" => dictionary! { "In" => inner },
+            } },
+            100, 400, word.clone() + "/In Do\n",
+        ));
+        let stay = d.add_object(form(
+            dictionary! {}, 400, 100,
+            format!("/Span <</ActualText ({WORD})>> BDC 0 0 10 10 re f EMC\n"),
+        ));
+        let tile = d.add_object(packed(
+            dictionary! {
+                "Type" => "Pattern", "PatternType" => 1, "PaintType" => 1, "TilingType" => 1,
+                "BBox" => rect(0, 0, 100, 20), "XStep" => 100, "YStep" => 20,
+                "Resources" => dictionary! { "Font" => fonts() },
+            },
+            word.clone(),
+        ));
+        let glow = d.add_object(form(
+            dictionary! {
+                "Resources" => dictionary! { "Font" => fonts() },
+                "Group" => dictionary! { "S" => "Transparency", "CS" => "DeviceGray" },
+            },
+            0, 0, word.clone(),
+        ));
+        let state = d.add_object(dictionary! {
+            "SMask" => dictionary! { "Type" => "Mask", "S" => "Luminosity", "G" => glow },
+        });
+        let letter = d.add_object(packed(
+            dictionary! {}, format!("500 0 d0 0 0 400 400 re f\n%{WORD}\n"),
+        ));
+        let drawn_font = d.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type3", "FontBBox" => rect(0, 0, 500, 500),
+            "FontMatrix" => vec![Object::Real(0.001), 0.into(), 0.into(), Object::Real(0.001), 0.into(), 0.into()],
+            "CharProcs" => dictionary! { "a" => letter },
+            "Encoding" => dictionary! { "Type" => "Encoding", "Differences" => vec![97.into(), "a".into()] },
+            "FirstChar" => 97, "LastChar" => 97, "Widths" => vec![500.into()],
+            "Resources" => dictionary! {},
+        });
+        let resources: Object = dictionary! {
+            "Font" => dictionary! { "F1" => font, "F3" => drawn_font },
+            "XObject" => dictionary! { "Im" => image, "Out" => outer, "Stay" => stay },
+            "Pattern" => dictionary! { "Tile" => tile },
+            "ExtGState" => dictionary! { "Glow" => state },
+            "Properties" => dictionary! {
+                "Named" => dictionary! { "ActualText" => text(WORD), "Alt" => utf16(WORD), "E" => text(WORD) },
+            },
+        }
+        .into();
+        let resources = if lists_shared { d.add_object(resources).into() } else { resources };
+        let hex: String = WORD.bytes().map(|b| format!("{b:02X}")).collect();
+        let body = page_line(100, 560, WORD)
+            + &format!("/Span <</ActualText ({WORD}) /Alt <{hex}> /E ({WORD})>> BDC\n")
+            + &page_line(100, 540, "x")
+            + &page_line(72, 700, "KEEPTEXT")
+            + "EMC\n/Span /Named BDC\n"
+            + &page_line(100, 520, "x")
+            + &page_line(72, 720, "KEEPTEXT")
+            + "EMC\nq 100 0 0 50 100 450 cm /Im Do Q\n/Out Do\n/Stay Do\n"
+            + "q /Pattern cs /Tile scn 220 450 60 60 re f Q\n"
+            + "q /Glow gs 220 540 60 20 re f Q\n"
+            + "BT /F3 18 Tf 200 580 Td (a) Tj ET\n";
+        let body = d.add_object(packed(dictionary! {}, body));
+        let thumb = d.add_object(gray(None));
+        let private = |d: &mut Document| {
+            let data = d.add_object(packed(dictionary! {}, WORD.to_string()));
+            dictionary! { "App" => dictionary! { "Private" => data } }
+        };
+        let (on_page, on_file) = (private(d), private(d));
+        let first = d.get_dictionary_mut(pages[0]).unwrap();
+        first.set("Contents", body);
+        first.set("Resources", resources.clone());
+        first.set("Thumb", thumb);
+        first.set("PieceInfo", on_page);
+        if lists_shared {
+            d.get_dictionary_mut(pages[1]).unwrap().set("Resources", resources);
+        }
+        let catalog = d.catalog_mut().unwrap();
+        catalog.set("PieceInfo", on_file);
+        let tags = catalog.get(b"StructTreeRoot").unwrap().as_reference().unwrap();
+        let mut elem = dictionary! {
+            "Type" => "StructElem", "S" => "Figure", "P" => tags, "Pg" => pages[0], "K" => 0,
+        };
+        for key in ["Alt", "ActualText", "E", "T"] {
+            elem.set(key, text(WORD));
+        }
+        let elem = d.add_object(elem);
+        d.get_dictionary_mut(tags).unwrap().get_mut(b"K").unwrap().as_array_mut().unwrap().push(elem.into());
+
+        let path = write_temp(doc, "everywhere");
+        let before = std::fs::read(&path).unwrap();
+        assert!(file_holds(&before, WORD));
+        let mut docs = HashMap::new();
+        let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+        redact(pdfium, &mut docs, info.id, 0, BOX);
+        save(pdfium, &mut docs, info.id, None);
+        let after = std::fs::read(&path).unwrap();
+        let mut places = Vec::new();
+        for (id, o) in &Document::load_mem(&after).unwrap().objects {
+            let mut one = Document::new();
+            one.objects.insert((1, 0), o.clone());
+            let mut bytes = Vec::new();
+            one.trailer.set("Root", Object::Reference((1, 0)));
+            one.save_to(&mut bytes).unwrap();
+            if file_holds(&bytes, WORD) {
+                places.push(format!("{id:?} {:.300}", format!("{o:?}")));
+            }
+        }
+        assert!(places.is_empty(), "lists shared: {lists_shared}, still in:\n{}", places.join("\n"));
+        assert!(!file_holds(&after, WORD));
+        assert!(page_text(&docs, info.id, 0).unwrap().contains("KEEPTEXT"));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The see-through mask of a picture shows its outline, and a shape can be
+/// filled with a repeated tile holding words. Both go, also from shared lists.
+#[test]
+fn a_pictures_mask_and_a_tiled_fill_leave_the_file() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let one = "q 100 0 0 50 100 400 cm /Im Do Q\nq /Pattern cs /Tile scn 100 500 150 60 re f Q\n"
+        .to_string()
+        + &page_line(72, 700, "KEEPTEXT");
+    let two = "q /Pattern cs /TileKeep scn 100 500 150 60 re f Q\n";
+    let mut f = fixture(&[&one, two]);
+    let d = &mut f.doc;
+    let picture = |word: &str, mask: Option<ObjectId>| {
+        let mut dict = dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 4, "Height" => 3,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        };
+        if let Some(mask) = mask {
+            dict.set("SMask", mask);
+        }
+        Stream::new(dict, word.as_bytes().to_vec())
+    };
+    let tile = |word: &str| {
+        let dict = dictionary! {
+            "Type" => "Pattern", "PatternType" => 1, "PaintType" => 1, "TilingType" => 1,
+            "BBox" => rect(0, 0, 50, 20), "XStep" => 50, "YStep" => 20,
+            "Resources" => dictionary! {},
+        };
+        Stream::new(dict, format!("0 0 20 10 re f\n%{word}\n").into_bytes())
+    };
+    let mask = d.add_object(picture("SECRETMASK12", None));
+    let image = d.add_object(picture("SECRETIMAGE1", Some(mask)));
+    let (gone, keep) = (d.add_object(tile("SECRETTILE")), d.add_object(tile("KEEPTILE")));
+    let lists = d.add_object(dictionary! {
+        "Font" => d.get_dictionary(f.page_ids[0]).unwrap().get(b"Resources").unwrap()
+            .as_dict().unwrap().get(b"Font").unwrap().clone(),
+        // The mask is also listed by itself.
+        "XObject" => dictionary! { "Im" => image, "Mask" => mask },
+        "Pattern" => dictionary! { "Tile" => gone, "TileKeep" => keep },
+    });
+    for p in &f.page_ids {
+        d.get_dictionary_mut(*p).unwrap().set("Resources", lists);
+    }
+    let path = write_temp(f.doc, "mask-tile");
+    let mut docs = HashMap::new();
+    let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+    let mut second = render_page(&docs, info.id, 1, 300, false).unwrap().data_url;
+    redact(pdfium, &mut docs, info.id, 0, BOX);
+    assert_eq!(verify(&mut docs, info.id).still_stored, 0);
+    save(pdfium, &mut docs, info.id, None);
+    let after = std::fs::read(&path).unwrap();
+    let left: Vec<_> = ["SECRETMASK12", "SECRETIMAGE1", "SECRETTILE"]
+        .into_iter()
+        .filter(|w| file_holds(&after, w))
+        .collect();
+    assert!(left.is_empty(), "still in the file: {left:?}");
+    second = (second == render_page(&docs, info.id, 1, 300, false).unwrap().data_url).to_string();
+    assert!(file_holds(&after, "KEEPTILE") && second == "true", "page 2 changed");
+    let _ = std::fs::remove_file(path);
+}
+
+/// Reading text the check cannot read, or cannot tie to a page, has to keep
+/// the report from saying "Verified".
+#[test]
+fn reading_text_that_cannot_be_judged_is_never_verified() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let mut docs = HashMap::new();
+    let mut check = |name: &str, form: &str, change: &dyn Fn(&mut Fixture)| {
+        let mut f = fixture(&[&(page_line(72, 700, "KEEPTEXT") + "/Fm Do\n"), ""]);
+        let form = f.doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => rect(0, 0, 100, 40),
+            },
+            form.as_bytes().to_vec(),
+        ));
+        let page = f.doc.get_dictionary_mut(f.page_ids[0]).unwrap();
+        let lists = page.get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+        lists.set("XObject", dictionary! { "Fm" => form });
+        change(&mut f);
+        let path = write_temp(f.doc, name);
+        let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+        redact(pdfium, &mut docs, info.id, 0, BOX);
+        let u = verify(&mut docs, info.id).unchecked;
+        let _ = std::fs::remove_file(path);
+        (u.unreadable_pages, u.descriptions)
+    };
+    let tag = |f: &mut Fixture, page: Option<ObjectId>| {
+        let root = f.doc.new_object_id();
+        let mut elem = dictionary! {
+            "Type" => "StructElem", "S" => "Figure", "P" => root, "K" => 0, "T" => text("who"),
+        };
+        if let Some(page) = page {
+            elem.set("Pg", page);
+        }
+        let elem = f.doc.add_object(elem);
+        f.doc.objects.insert(root, dictionary! { "Type" => "StructTreeRoot", "K" => elem }.into());
+        f.doc.catalog_mut().unwrap().set("StructTreeRoot", root);
+    };
+    let fine = "/Span <</Lang (en)>> BDC 0 0 10 10 re f EMC";
+    assert_eq!(check("judge-fine", fine, &|_| {}), (vec![], 0));
+    let cut_off = "/Span <</ActualText (SECRET BDC 0 0 10 10 re f EMC";
+    assert_eq!(check("judge-cut-off", cut_off, &|_| {}), (vec![0], 0));
+    assert_eq!(check("judge-page-2", fine, &|f| tag(f, Some(f.page_ids[1]))), (vec![], 0));
+    assert_eq!(check("judge-no-page", fine, &|f| tag(f, None)), (vec![], 1));
+    // Points at something that is not a page of this file.
+    assert_eq!(check("judge-lost-page", fine, &|f| tag(f, Some(f.pages_id))), (vec![], 1));
 }
