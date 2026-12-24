@@ -121,6 +121,9 @@ pub struct RedactOutcome {
     pub removed_text: u32,
     pub removed_images: u32,
     pub removed_other: u32,
+    pub removed_notes: u32,
+    pub removed_links: u32,
+    pub removed_fields: u32,
 }
 
 /// An applied redaction region to re-check, in display space.
@@ -144,11 +147,19 @@ pub struct LeftoverText {
     pub sample: String,
 }
 
+/// A note, link or form field still touching an applied redaction rect.
+#[derive(Serialize, Clone)]
+pub struct LeftoverAnnotation {
+    pub page: u16,
+    pub kind: String,
+}
+
 /// Post-redaction proof: what the engine re-checked after content was removed.
 #[derive(Serialize, Clone)]
 pub struct RedactVerification {
     pub regions_checked: u32,
     pub leftover: Vec<LeftoverText>,
+    pub leftover_annotations: Vec<LeftoverAnnotation>,
     /// Full-document pattern re-sweep. Non-empty means sensitive-looking data
     /// is still in the file — either deliberately left or never marked.
     pub remaining_matches: Vec<RedactMatch>,
@@ -166,6 +177,15 @@ pub struct Unchecked {
     pub unplaced_chars: u32,
     /// Pattern matches the sweep found but could not place on a page.
     pub unplaced_matches: u32,
+    /// Page objects on redacted pages with no position.
+    pub unplaced_objects: u32,
+    /// Notes, links and form fields on redacted pages with no position.
+    pub unplaced_annotations: u32,
+    /// Alternative texts for screen readers tied to redacted pages: words about
+    /// the content, stored without a position.
+    pub descriptions: u32,
+    /// Set when notes, links and form fields could not be checked at all.
+    pub annotations_error: Option<String>,
 }
 
 /// One word-level change in a page's text, aligned to the other document's
@@ -433,8 +453,8 @@ pub enum PdfRequest {
         reply: Sender<Result<Vec<RedactMatch>, String>>,
     },
     /// TRUE redaction: permanently remove every page object touching a rect,
-    /// then lay an opaque black box over it. Content is gone from the file, not
-    /// merely hidden.
+    /// and every note, link and form field touching it, then lay an opaque black
+    /// box over it. Content is gone from the file, not merely hidden.
     RedactRegions {
         id: u32,
         page: u16,
@@ -693,10 +713,10 @@ pub fn spawn(resource_dir: Option<PathBuf>) -> PdfWorkerHandle {
                         let _ = reply.send(find_patterns(&docs, id, &kinds));
                     }
                     PdfRequest::RedactRegions { id, page, rects, reply } => {
-                        let _ = reply.send(redact_regions(&mut docs, id, page, &rects));
+                        let _ = reply.send(redact_regions(pdfium, &mut docs, id, page, &rects, qpdf.as_deref()));
                     }
                     PdfRequest::VerifyRedactions { id, regions, kinds, reply } => {
-                        let _ = reply.send(verify_redactions(&docs, id, &regions, &kinds));
+                        let _ = reply.send(verify_redactions(&mut docs, id, &regions, &kinds, qpdf.as_deref()));
                     }
                     PdfRequest::SignDocument {
                         id, identity, reason, name, location, out, reply,
@@ -2217,22 +2237,20 @@ fn delete_annotation(
 
 // ---- redaction ----
 
-/// Two axis-aligned rects (each `left, bottom, right, top`) overlap?
-fn rects_intersect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
-    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
-}
-
 /// TRUE redaction: for every page object whose bounds touch a redaction rect,
 /// remove it outright (its operators vanish when the content stream is
 /// regenerated — this is real deletion, not a cover-up), then draw an opaque
 /// black box over each rect as the visible mark. Over-removes a text run that
 /// only partly overlaps a rect; that is the safe failure direction — better to
-/// drop a neighbouring word than to leak the redacted one.
+/// drop a neighbouring word than to leak the redacted one. Notes, links and
+/// form fields are not page objects; redact.rs removes those first.
 fn redact_regions(
+    pdfium: &'static Pdfium,
     docs: &mut HashMap<u32, OpenDoc>,
     id: u32,
     page_index: u16,
     rects: &[RedactRect],
+    qpdf: Option<&std::path::Path>,
 ) -> Result<RedactOutcome, String> {
     let entry = docs.get_mut(&id).ok_or("Document is not open")?;
     if rects.is_empty() {
@@ -2241,28 +2259,58 @@ fn redact_regions(
             removed_text: 0,
             removed_images: 0,
             removed_other: 0,
+            removed_notes: 0,
+            removed_links: 0,
+            removed_fields: 0,
         });
     }
 
-    // Display-space rects → page space, and collect the objects they touch —
-    // counted by kind, so the report can say what was actually deleted.
-    let (page_rects, to_remove, removed_text, removed_images, removed_other) = {
+    let (page_rects, has_annotations) = {
         let page = entry
             .doc
             .pages()
             .get(page_index.into())
             .map_err(|e| format!("Page {page_index} not found: {e}"))?;
         let ctx = space_ctx(&page);
-        let page_rects: Vec<(f32, f32, f32, f32)> = rects
+        let page_rects: Vec<crate::redact::Area> = rects
             .iter()
             .map(|r| rect_to_page(ctx, r.left, r.bottom, r.right, r.top))
             .collect();
+        (page_rects, !page.annotations().is_empty())
+    };
+    let is_xfa = entry.doc.form().is_some_and(|form| {
+        matches!(form.form_type(), PdfFormType::XfaFull | PdfFormType::XfaForeground)
+    });
+    let mut removed = crate::redact::Removed::default();
+    if has_annotations || is_xfa {
+        let page_count = entry.doc.pages().len() as usize;
+        let plain = snapshot_plain_bytes(docs, id, qpdf)?;
+        let (bytes, counts) =
+            crate::redact::scrub(&plain, page_index, page_count, &page_rects)?;
+        let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+        entry.doc = reopen(pdfium, bytes, None, page_count as PdfPageIndex)?;
+        // The snapshot is decrypted and has real appearance streams (as in
+        // signing); save_password still re-encrypts on save.
+        entry.doc_password = None;
+        entry.session_highlights.clear();
+        removed = counts;
+    }
+    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+
+    // Collect the page objects the rects touch — counted by kind, so the
+    // report can say what was actually deleted.
+    let (to_remove, removed_text, removed_images, removed_other) = {
+        let page = entry
+            .doc
+            .pages()
+            .get(page_index.into())
+            .map_err(|e| format!("Page {page_index} not found: {e}"))?;
         let mut to_remove: Vec<u16> = Vec::new();
         let (mut n_text, mut n_img, mut n_other) = (0u32, 0u32, 0u32);
         for (i, object) in page.objects().iter().enumerate() {
             let Ok(b) = object.bounds() else { continue };
             let ob = (b.left().value, b.bottom().value, b.right().value, b.top().value);
-            if page_rects.iter().any(|&r| rects_intersect(r, ob)) {
+            if page_rects.iter().any(|&r| crate::redact::overlap(r, ob)) {
                 to_remove.push(i as u16);
                 if object.as_text_object().is_some() {
                     n_text += 1;
@@ -2273,7 +2321,7 @@ fn redact_regions(
                 }
             }
         }
-        (page_rects, to_remove, n_text, n_img, n_other)
+        (to_remove, n_text, n_img, n_other)
     };
 
     // Build the black cover boxes before taking the page mutably (each borrows
@@ -2326,19 +2374,26 @@ fn redact_regions(
         removed_text,
         removed_images,
         removed_other,
+        removed_notes: removed.notes,
+        removed_links: removed.links,
+        removed_fields: removed.fields,
     })
 }
 
 /// The proof pass behind the post-redaction report: walk every character on
 /// each redacted page and flag any glyph still positioned inside an applied
-/// rect, then re-run the pattern sweep over the whole document. Read-only.
+/// rect, read the file's notes, links and form fields back the same way, then
+/// re-run the pattern sweep over the page text of the whole document. Read-only.
 fn verify_redactions(
-    docs: &HashMap<u32, OpenDoc>,
+    docs: &mut HashMap<u32, OpenDoc>,
     id: u32,
     regions: &[VerifyRegion],
     kinds: &[String],
+    qpdf: Option<&std::path::Path>,
 ) -> Result<RedactVerification, String> {
+    let plain = snapshot_plain_bytes(docs, id, qpdf);
     let doc = &docs.get(&id).ok_or("Document is not open")?.doc;
+    let mut boxes = std::collections::BTreeMap::new();
 
     let mut pages: Vec<u16> = regions.iter().map(|r| r.page).collect();
     pages.sort_unstable();
@@ -2357,6 +2412,9 @@ fn verify_redactions(
             .filter(|r| r.page == page_index)
             .map(|r| rect_to_page(ctx, r.left, r.bottom, r.right, r.top))
             .collect();
+        boxes.insert(page_index, page_rects.clone());
+        unchecked.unplaced_objects +=
+            page.objects().iter().filter(|o| o.bounds().is_err()).count() as u32;
         let Ok(text) = page.text() else {
             unchecked.pages.push(page_index);
             continue;
@@ -2374,7 +2432,7 @@ fn verify_redactions(
             // A glyph with no text mapping can still be copied as garbage.
             let ch = ch.unwrap_or('\u{FFFD}');
             let cb = (b.left().value, b.bottom().value, b.right().value, b.top().value);
-            if page_rects.iter().any(|&r| rects_intersect(r, cb)) {
+            if page_rects.iter().any(|&r| crate::redact::overlap(r, cb)) {
                 found.push(ch);
             }
         }
@@ -2384,11 +2442,27 @@ fn verify_redactions(
         }
     }
 
+    let mut leftover_annotations = Vec::new();
+    let page_count = doc.pages().len() as usize;
+    match plain.and_then(|bytes| crate::redact::inspect(&bytes, page_count, &boxes)) {
+        Ok(found) => {
+            unchecked.unplaced_annotations = found.unplaced;
+            unchecked.descriptions = found.descriptions;
+            leftover_annotations = found
+                .leftover
+                .into_iter()
+                .map(|(page, kind)| LeftoverAnnotation { page, kind: kind.to_string() })
+                .collect();
+        }
+        Err(e) => unchecked.annotations_error = Some(e),
+    }
+
     unchecked.pages.sort_unstable();
     unchecked.pages.dedup();
     Ok(RedactVerification {
         regions_checked: regions.len() as u32,
         leftover,
+        leftover_annotations,
         remaining_matches,
         unchecked,
     })
@@ -2744,9 +2818,9 @@ mod tests {
     /// single instance and serialize on this lock (cargo runs tests in
     /// parallel threads by default — unguarded, the process crashes natively).
     static PDFIUM: OnceLock<Option<&'static Pdfium>> = OnceLock::new();
-    static ENGINE_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static ENGINE_LOCK: Mutex<()> = Mutex::new(());
 
-    fn test_pdfium() -> Option<&'static Pdfium> {
+    pub(super) fn test_pdfium() -> Option<&'static Pdfium> {
         *PDFIUM.get_or_init(|| match bind_pdfium(None) {
             Ok(p) => Some(Box::leak(Box::new(p))),
             Err(_) => {
@@ -3020,7 +3094,7 @@ mod tests {
 
         // Redact the SSN's rectangle; the outcome reports the deleted text run.
         let rect = RedactRect { left: ssn.left, bottom: ssn.bottom, right: ssn.right, top: ssn.top };
-        let outcome = redact_regions(&mut docs, info.id, ssn.page, &[rect]).unwrap();
+        let outcome = redact_regions(pdfium, &mut docs, info.id, ssn.page, &[rect], None).unwrap();
         assert!(outcome.removed_text >= 1, "outcome must report the removed text run");
 
         // The proof pass agrees: nothing extractable under the rect, and the
@@ -3033,10 +3107,11 @@ mod tests {
             top: ssn.top,
         };
         let proof = verify_redactions(
-            &docs,
+            &mut docs,
             info.id,
             &[region],
             &["SSN".to_string(), "Email".to_string()],
+            None,
         )
         .unwrap();
         assert_eq!(proof.regions_checked, 1);

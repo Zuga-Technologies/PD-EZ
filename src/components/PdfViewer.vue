@@ -109,6 +109,9 @@ interface RedactReport {
   removedText: number;
   removedImages: number;
   removedOther: number;
+  removedNotes: number;
+  removedLinks: number;
+  removedFields: number;
   pages: number;
   verify: RedactVerification | null;
   verifyError: string | null;
@@ -116,7 +119,13 @@ interface RedactReport {
 const redactReport = ref<RedactReport | null>(null);
 const reportRemovedTotal = computed(() => {
   const r = redactReport.value;
-  return r ? r.removedText + r.removedImages + r.removedOther : 0;
+  return r
+    ? r.removedText + r.removedImages + r.removedOther + r.removedNotes + r.removedLinks + r.removedFields
+    : 0;
+});
+const reportLeftover = computed(() => {
+  const v = redactReport.value?.verify;
+  return v ? v.leftover.length + v.leftover_annotations.length : 0;
 });
 /** Why the proof pass is incomplete, or "" when it looked at everything. */
 const reportUnchecked = computed(() => {
@@ -130,6 +139,14 @@ const reportUnchecked = computed(() => {
   }
   if (u.unplaced_chars) parts.push(`${u.unplaced_chars} character(s) on redacted pages have no position`);
   if (u.unplaced_matches) parts.push(`${u.unplaced_matches} sensitive pattern(s) have no position on the page`);
+  if (u.unplaced_objects) parts.push(`${u.unplaced_objects} item(s) on redacted pages have no position`);
+  if (u.unplaced_annotations) {
+    parts.push(`${u.unplaced_annotations} note(s), link(s) or form field(s) on redacted pages have no position`);
+  }
+  if (u.descriptions) {
+    parts.push(`${u.descriptions} hidden description(s) for screen readers may repeat what was removed`);
+  }
+  if (u.annotations_error) parts.push(`notes, links and form fields could not be checked (${u.annotations_error})`);
   return parts.join("; ");
 });
 const redactScanOpen = ref(false);
@@ -339,7 +356,7 @@ async function applyRedactions() {
   if (!doc.value || busy.value || !pendingRedactions.value.length) return;
   const n = pendingRedactions.value.length;
   const ok = await confirm(
-    `Permanently remove the content under ${n} marked region(s)? This deletes the underlying text and images and cannot be undone.`,
+    `Permanently remove the content under ${n} marked region(s)? This deletes the underlying text and images, and any notes, links and form fields the regions touch. It cannot be undone.`,
     { title: "Apply redactions", kind: "warning" },
   );
   if (!ok) return;
@@ -356,6 +373,9 @@ async function applyRedactions() {
     let removedText = 0;
     let removedImages = 0;
     let removedOther = 0;
+    let removedNotes = 0;
+    let removedLinks = 0;
+    let removedFields = 0;
     for (const [page, rects] of byPage) {
       const out = await api.redactRegions(
         doc.value.id,
@@ -365,10 +385,13 @@ async function applyRedactions() {
       removedText += out.removed_text;
       removedImages += out.removed_images;
       removedOther += out.removed_other;
+      removedNotes += out.removed_notes;
+      removedLinks += out.removed_links;
+      removedFields += out.removed_fields;
+      dirty.value = true; // even if a later page fails
+      pendingRedactions.value = pendingRedactions.value.filter((r) => r.page !== page);
     }
-    pendingRedactions.value = [];
-    dirty.value = true;
-    for (const page of byPage.keys()) await refreshPage(page);
+    applyInfo(doc.value); // fields, objects and undo steps point at things now gone
 
     // Proof pass: re-check the exact regions just applied, and re-sweep the
     // whole document for every pattern kind (broader than what was scanned —
@@ -385,6 +408,9 @@ async function applyRedactions() {
       removedText,
       removedImages,
       removedOther,
+      removedNotes,
+      removedLinks,
+      removedFields,
       pages: byPage.size,
       verify,
       verifyError,
@@ -1989,23 +2015,28 @@ onBeforeUnmount(() => {
         <p class="protect-hint">
           {{ reportRemovedTotal }} object(s) permanently removed across
           {{ redactReport.pages }} page(s) — {{ redactReport.removedText }} text,
-          {{ redactReport.removedImages }} image(s), {{ redactReport.removedOther }} other.
+          {{ redactReport.removedImages }} image(s), {{ redactReport.removedNotes }} note(s) or mark(s),
+          {{ redactReport.removedLinks }} link(s), {{ redactReport.removedFields }} form field(s),
+          {{ redactReport.removedOther }} other.
         </p>
 
         <template v-if="redactReport.verify">
           <p v-if="reportUnchecked" class="report-bad">
             ⚠ NOT fully verified: {{ reportUnchecked }}. Check the file yourself before you send it.
           </p>
-          <p :class="redactReport.verify.leftover.length ? 'report-bad' : reportUnchecked ? 'report-warn' : 'report-ok'">
-            {{ redactReport.verify.leftover.length
-              ? "⚠ Text is still extractable under a redacted area — do NOT send this file:"
+          <p :class="reportLeftover ? 'report-bad' : reportUnchecked ? 'report-warn' : 'report-ok'">
+            {{ reportLeftover
+              ? "⚠ Something is still readable under a redacted area — do NOT send this file:"
               : reportUnchecked
               ? "Nothing was found under the redacted areas in the parts that could be checked."
-              : "✓ Verified: nothing under the redacted areas is selectable or extractable anymore." }}
+              : "✓ Verified: no text, note, link or form field is left under the redacted areas." }}
           </p>
-          <ul v-if="redactReport.verify.leftover.length" class="report-list">
+          <ul v-if="reportLeftover" class="report-list">
             <li v-for="(l, i) in redactReport.verify.leftover" :key="'lo' + i">
               p.{{ l.page + 1 }} — {{ l.sample }}
+            </li>
+            <li v-for="(l, i) in redactReport.verify.leftover_annotations" :key="'la' + i">
+              p.{{ l.page + 1 }} — {{ l.kind }}
             </li>
           </ul>
 
@@ -2014,7 +2045,7 @@ onBeforeUnmount(() => {
               ? `⚠ A fresh scan still finds ${redactReport.verify.remaining_matches.length} sensitive pattern(s) elsewhere in the document — left unmarked or never scanned:`
               : reportUnchecked
               ? "A fresh scan finds no sensitive patterns in the parts that could be checked."
-              : "✓ Verified: a fresh scan of the whole document finds no SSNs, emails, card numbers, or phone numbers." }}
+              : "✓ Verified: a fresh scan of the page text in the whole document finds no SSNs, emails, card numbers, or phone numbers." }}
           </p>
           <ul v-if="redactReport.verify.remaining_matches.length" class="report-list">
             <li v-for="(m, i) in redactReport.verify.remaining_matches" :key="'rm' + i">
@@ -2031,7 +2062,14 @@ onBeforeUnmount(() => {
           <ul>
             <li>Save first — the file on disk only changes when you save.</li>
             <li>This check is not certified for legal, medical, or classified material.</li>
-            <li>Document properties (title, author, other metadata) are not scanned.</li>
+            <li>
+              Document properties (title, author, other metadata), bookmarks and attached files
+              are not scanned.
+            </li>
+            <li>
+              The scan for sensitive patterns does not read notes, link addresses or form values
+              outside the boxes you drew.
+            </li>
             <li>
               The scan reads the text layer only — words inside pictures or un-OCR'd
               scanned pages are invisible to it. Run OCR first on scanned documents,

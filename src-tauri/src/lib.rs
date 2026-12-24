@@ -2,6 +2,7 @@ mod a11y;
 mod ap;
 mod license;
 mod pdf_worker;
+mod redact;
 mod safe_write;
 mod settings;
 mod sign;

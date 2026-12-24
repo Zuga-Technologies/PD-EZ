@@ -123,6 +123,9 @@ export interface RedactOutcome {
   removed_text: number;
   removed_images: number;
   removed_other: number;
+  removed_notes: number;
+  removed_links: number;
+  removed_fields: number;
 }
 
 export interface VerifyRegion extends RedactRect {
@@ -137,9 +140,20 @@ export interface LeftoverText {
 export interface RedactVerification {
   regions_checked: number;
   leftover: LeftoverText[];
+  /** Notes, links or form fields still touching a redacted area. */
+  leftover_annotations: { page: number; kind: string }[];
   remaining_matches: RedactMatch[];
   /** What the checks could not look at; anything here means "not verified". */
-  unchecked: { pages: number[]; unplaced_chars: number; unplaced_matches: number };
+  unchecked: {
+    pages: number[];
+    unplaced_chars: number;
+    unplaced_matches: number;
+    unplaced_objects: number;
+    unplaced_annotations: number;
+    descriptions: number;
+    /** Why notes, links and form fields could not be checked at all, or null. */
+    annotations_error: string | null;
+  };
 }
 
 export interface DiffSegment {
