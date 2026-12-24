@@ -278,7 +278,7 @@ fn verification_covers_notes_links_and_fields() {
     assert!(clean.leftover_annotations.is_empty());
     let u = clean.unchecked;
     assert_eq!(
-        (u.unplaced_objects, u.unplaced_annotations, u.descriptions, u.annotations_error),
+        (u.unplaced_objects, u.unplaced_annotations, u.descriptions, u.file_error),
         (0, 0, 0, None)
     );
     let _ = std::fs::remove_file(path);
@@ -520,4 +520,388 @@ fn save_replaces_the_file_instead_of_writing_over_it() {
     let again = open_doc(pdfium, &mut docs, &mut 5, path.clone(), None).unwrap();
     assert_eq!(again.page_count, 2);
     let _ = std::fs::remove_file(path);
+}
+
+/// Where the two pages of `shared_fixture` keep their resource lists.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lists {
+    /// Both pages point at one resource dictionary.
+    Shared,
+    /// Neither page has one; it comes from the /Pages node above them.
+    Inherited,
+    /// Each page has its own, but both point at one /XObject list.
+    SharedXObjects,
+}
+
+/// Page 1 paints a picture, and a form holding text and a second form with a
+/// picture, all under BOX. Page 2 lists the same objects and paints `page_two`.
+fn shared_fixture(lists: Lists, forms_own_resources: bool, page_two: &str) -> Document {
+    let one = "q 100 0 0 50 100 400 cm /Im0 Do Q\n/Fm0 Do\n/Span /MC0 BDC\n".to_string()
+        + &page_line(100, 560, "x")
+        + "EMC\n"
+        + &page_line(72, 700, "KEEPTEXT");
+    let two = page_line(72, 700, "KEEPTWO") + "/FmKeep Do\n" + page_two;
+    let mut f = fixture(&[&one, &two]);
+    let d = &mut f.doc;
+    let packed = |dict: lopdf::Dictionary, body: String| {
+        let mut s = Stream::new(dict, (body + &" ".repeat(400)).into_bytes());
+        s.compress().unwrap();
+        assert!(s.is_compressed());
+        s
+    };
+    let picture = |pixels: &str| {
+        let body = pixels.repeat(48 * 4 / pixels.len() + 1);
+        packed(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 8, "Height" => 8,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            body,
+        )
+    };
+    let im0 = d.add_object(picture("SECRETPIXELS"));
+    let im1 = d.add_object(picture("SECRETDEEPPIX"));
+    let font = d
+        .objects
+        .iter()
+        .find(|(_, o)| o.as_dict().is_ok_and(|d| d.has(b"BaseFont")))
+        .map(|(&id, _)| id)
+        .unwrap();
+    let form = |x: i64, y: i64, resources: Option<lopdf::Dictionary>, body: String| {
+        let mut dict = dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "BBox" => rect(0, 0, 200, 40),
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()],
+        };
+        if let Some(r) = resources {
+            dict.set("Resources", r);
+        }
+        packed(dict, body)
+    };
+    let fonts = || dictionary! { "F1" => font };
+    let fm1 = d.add_object(form(
+        0,
+        0,
+        forms_own_resources
+            .then(|| dictionary! { "Font" => fonts(), "XObject" => dictionary! { "Im1" => im1 } }),
+        page_line(5, 5, "SECRETNESTED") + "q 20 0 0 20 150 5 cm /Im1 Do Q\n",
+    ));
+    let fm0 = d.add_object(form(
+        100,
+        500,
+        forms_own_resources
+            .then(|| dictionary! { "Font" => fonts(), "XObject" => dictionary! { "Fm1" => fm1 } }),
+        page_line(5, 22, "SECRETFORM") + "/Fm1 Do\n",
+    ));
+    let keep = d.add_object(form(
+        72,
+        200,
+        Some(dictionary! { "Font" => fonts() }),
+        page_line(5, 5, "KEEPFORM"),
+    ));
+    let mut names = dictionary! { "Im0" => im0, "Fm0" => fm0, "FmKeep" => keep };
+    if !forms_own_resources {
+        names.set("Fm1", fm1);
+        names.set("Im1", im1);
+    }
+    let resources = |names: Object| {
+        dictionary! {
+            "Font" => fonts(), "XObject" => names,
+            "Properties" => dictionary! {
+                "MC0" => dictionary! { "ActualText" => text("SECRETPROP") },
+            },
+        }
+    };
+    match lists {
+        Lists::Shared => {
+            let r = d.add_object(resources(names.into()));
+            for p in &f.page_ids {
+                d.get_dictionary_mut(*p).unwrap().set("Resources", r);
+            }
+        }
+        Lists::Inherited => {
+            d.get_dictionary_mut(f.pages_id).unwrap().set("Resources", resources(names.into()));
+            for p in &f.page_ids {
+                d.get_dictionary_mut(*p).unwrap().remove(b"Resources");
+            }
+        }
+        Lists::SharedXObjects => {
+            let names = d.add_object(names);
+            for (i, p) in f.page_ids.iter().enumerate() {
+                let mut r = resources(names.into());
+                if i == 1 {
+                    r.remove(b"Properties");
+                }
+                d.get_dictionary_mut(*p).unwrap().set("Resources", r);
+            }
+        }
+    }
+    f.doc
+}
+
+const HIDDEN: [&str; 6] =
+    ["SECRETPIXELS", "SECRETDEEPPIX", "SECRETFORM", "SECRETNESTED", "SECRETPROP", "SECRET"];
+
+/// Pages often share or inherit one resource list. What a redaction takes off
+/// one page must not stay in the file just because that list still names it.
+#[test]
+fn redacted_pictures_and_forms_leave_shared_resource_lists() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let mut leaks = Vec::new();
+    for lists in [Lists::Shared, Lists::Inherited, Lists::SharedXObjects] {
+        for own in [true, false] {
+            let label = format!("{lists:?}, forms with their own resources: {own}");
+            let path = write_temp(shared_fixture(lists, own, ""), "shared");
+            let before = std::fs::read(&path).unwrap();
+            for w in HIDDEN {
+                assert!(file_holds(&before, w), "fixture must start with {w}: {label}");
+            }
+            let mut docs = HashMap::new();
+            let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+            let out = redact(pdfium, &mut docs, info.id, 0, BOX);
+            assert_eq!((out.removed_text, out.removed_images, out.removed_other), (1, 1, 1), "{label}");
+            let found = verify(&mut docs, info.id);
+            let u = found.unchecked;
+            assert_eq!(
+                (found.still_stored, u.still_shown, u.unreadable_pages, u.file_error),
+                (0, vec![], vec![], None),
+                "{label}"
+            );
+            save(pdfium, &mut docs, info.id, None);
+            let after = std::fs::read(&path).unwrap();
+            let left: Vec<_> = HIDDEN.iter().filter(|w| file_holds(&after, w)).collect();
+            if !left.is_empty() {
+                leaks.push(format!("{label}: {left:?}"));
+            }
+            assert!(page_text(&docs, info.id, 0).unwrap().contains("KEEPTEXT"), "{label}");
+            let two = page_text(&docs, info.id, 1).unwrap();
+            assert!(two.contains("KEEPTWO") && two.contains("KEEPFORM"), "{label}: {two}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    assert!(leaks.is_empty(), "still in the file:\n{}", leaks.join("\n"));
+}
+
+/// A page can carry a preview picture and private data of the program that made
+/// it; both can repeat what a box hides.
+#[test]
+fn redaction_removes_the_preview_picture_and_private_program_data() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let mut f = fixture(&[&page_line(72, 700, "KEEPTEXT")]);
+    let d = &mut f.doc;
+    let thumb = d.add_object(Stream::new(
+        dictionary! {
+            "Width" => 4, "Height" => 4, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+        },
+        b"SECRETTHUMBS".repeat(4),
+    ));
+    let private = |d: &mut Document, s: &str| {
+        let data = d.add_object(Stream::new(dictionary! {}, s.as_bytes().to_vec()));
+        dictionary! { "SomeApp" => dictionary! { "Private" => data } }
+    };
+    let on_page = private(d, "SECRETPAGEDATA");
+    let on_file = private(d, "SECRETFILEDATA");
+    let page = d.get_dictionary_mut(f.page_ids[0]).unwrap();
+    page.set("Thumb", thumb);
+    page.set("PieceInfo", on_page);
+    d.get_dictionary_mut(f.catalog_id).unwrap().set("PieceInfo", on_file);
+    let path = write_temp(f.doc, "thumb");
+    let words = ["SECRETTHUMBS", "SECRETPAGEDATA", "SECRETFILEDATA"];
+    let before = std::fs::read(&path).unwrap();
+    assert!(words.iter().all(|w| file_holds(&before, w)));
+
+    let mut docs = HashMap::new();
+    let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+    redact(pdfium, &mut docs, info.id, 0, BOX);
+    save(pdfium, &mut docs, info.id, None);
+    let after = std::fs::read(&path).unwrap();
+    let left: Vec<_> = words.iter().filter(|w| file_holds(&after, w)).collect();
+    assert!(left.is_empty(), "still in the file: {left:?}");
+    let _ = std::fs::remove_file(path);
+}
+
+/// A signature covers the exact bytes of the file, so a file nobody changed is
+/// copied, not rebuilt.
+#[test]
+fn an_unchanged_file_is_saved_byte_for_byte() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let path = std::env::temp_dir().join("pdez-safety-signed.pdf");
+    let copy = std::env::temp_dir().join("pdez-safety-signed-copy.pdf");
+    let signed = signed_file();
+    std::fs::write(&path, &signed).unwrap();
+    let mut docs = HashMap::new();
+    let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+    save(pdfium, &mut docs, info.id, Some(copy.clone()));
+    let same = std::fs::read(&copy).unwrap() == signed;
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(copy);
+    assert!(same, "Save as rebuilt a signed file nobody edited");
+}
+
+fn signed_file() -> Vec<u8> {
+    let params = crate::sign::SignParams {
+        reason: String::new(),
+        name: String::new(),
+        location: String::new(),
+    };
+    let pfx = crate::sign::test_support::make_test_pfx("zuga");
+    let signed =
+        crate::sign::sign_pdf(crate::sign::test_support::minimal_pdf(), &pfx, "zuga", &params);
+    signed.unwrap()
+}
+
+fn save(pdfium: &'static Pdfium, docs: &mut HashMap<u32, OpenDoc>, id: u32, path: Option<PathBuf>) {
+    save_doc(pdfium, docs, id, path, find_qpdf(None).as_deref()).unwrap();
+}
+
+/// When another page really paints what was removed, it stays there, and the
+/// check says on which page.
+#[test]
+fn what_another_page_still_paints_is_kept_and_reported() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    for (page_two, kept, erased) in [
+        ("q 50 0 0 50 400 100 cm /Im0 Do Q\n", "SECRETPIXELS", "SECRETFORM"),
+        // The nested form only: its text and picture stay, the rest goes.
+        ("/Fm1 Do\n", "SECRETDEEPPIX", "SECRETPIXELS"),
+    ] {
+        let path = write_temp(shared_fixture(Lists::Shared, false, page_two), "painted-twice");
+        let mut docs = HashMap::new();
+        let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+        redact(pdfium, &mut docs, info.id, 0, BOX);
+        let found = verify(&mut docs, info.id);
+        assert_eq!((found.unchecked.still_shown, found.still_stored), (vec![1], 0), "{page_two}");
+        save(pdfium, &mut docs, info.id, None);
+        let after = std::fs::read(&path).unwrap();
+        assert!(file_holds(&after, kept), "page 2 lost {kept}");
+        assert!(!file_holds(&after, erased), "{erased} is still in the file");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The rule: "Verified" needs every part to have been read. A page whose
+/// drawing instructions we cannot unpack may paint anything.
+#[test]
+fn an_unreadable_page_is_never_verified() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let run_length = |s: &str| {
+        let chunks = s.as_bytes().chunks(128);
+        let mut out: Vec<u8> =
+            chunks.flat_map(|c| [&[c.len() as u8 - 1], c].concat()).collect();
+        out.push(128);
+        Stream::new(dictionary! { "Filter" => "RunLengthDecode" }, out)
+    };
+    let mut damaged = Stream::new(dictionary! {}, page_line(72, 700, "KEEPTWO").repeat(20).into());
+    damaged.compress().unwrap();
+    damaged.content.truncate(damaged.content.len() / 2);
+    for (label, body) in [
+        ("format we cannot unpack", run_length("q 50 0 0 50 400 100 cm /Im0 Do Q\n")),
+        ("damaged data", damaged),
+    ] {
+        let mut doc = shared_fixture(Lists::Shared, true, "");
+        let body = doc.add_object(body);
+        let second = doc.get_pages()[&2];
+        doc.get_dictionary_mut(second).unwrap().set("Contents", body);
+        let path = write_temp(doc, "unreadable");
+        let mut docs = HashMap::new();
+        let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+        redact(pdfium, &mut docs, info.id, 0, BOX);
+        assert_eq!(verify(&mut docs, info.id).unchecked.unreadable_pages, [1], "{label}");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A removed picture that ends up in the file again, by whatever route, is
+/// found even though no page shows it.
+#[test]
+fn a_removed_picture_hidden_elsewhere_in_the_file_is_found() {
+    let doc = shared_fixture(Lists::Shared, true, "");
+    let mut before = Vec::new();
+    doc.clone().save_to(&mut before).unwrap();
+    let mut without = doc.clone();
+    let first = doc.get_pages()[&1];
+    let body = without.add_object(Stream::new(dictionary! {}, page_line(72, 700, "KEEPTEXT").into()));
+    without.get_dictionary_mut(first).unwrap().set("Contents", body);
+    let mut after = Vec::new();
+    without.clone().save_to(&mut after).unwrap();
+
+    let (clean, erased) = crate::redact::clean_up(&before, &after, 0, 2).unwrap();
+    let found = crate::redact::inspect(&clean, 2, &Default::default(), &erased).unwrap();
+    assert_eq!(found.still_stored, 0);
+    assert!(!file_holds(&clean, "SECRET") && file_holds(&clean, "KEEPFORM"));
+    let found = crate::redact::inspect(&after, 2, &Default::default(), &erased).unwrap();
+    assert_eq!(found.still_stored, 4, "two pictures and two forms");
+}
+
+/// Saving edits to a signed file ends its signature, so it needs a yes first.
+#[test]
+fn saving_edits_to_a_signed_file_needs_a_yes() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let path = std::env::temp_dir().join("pdez-safety-signed-edit.pdf");
+    let signed = signed_file();
+    std::fs::write(&path, &signed).unwrap();
+    let mut docs = HashMap::new();
+    let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+    rotate_pages(&mut docs, info.id, &[0], 1).unwrap();
+    let refused = save_doc(pdfium, &mut docs, info.id, None, None).unwrap_err();
+    assert_eq!(refused, SIGNATURE_WILL_END);
+    assert!(std::fs::read(&path).unwrap() == signed, "the signed file was touched");
+
+    docs.get_mut(&info.id).unwrap().signed = false; // what the yes does
+    save_doc(pdfium, &mut docs, info.id, None, None).unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert!(after != signed && !crate::sign::is_signed(&after));
+    let _ = std::fs::remove_file(path);
+}
+
+/// The copy shortcut must never win over an edit, or over a file that changed
+/// on the disk since it was opened.
+#[test]
+fn an_unedited_document_does_not_copy_a_file_that_changed() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let path = write_temp(fixture(&["", ""]).doc, "changed");
+    let mut docs = HashMap::new();
+    let info = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None).unwrap();
+    std::fs::write(&path, b"someone else's data").unwrap();
+    save_doc(pdfium, &mut docs, info.id, None, None).unwrap();
+    let again = open_doc(pdfium, &mut docs, &mut 5, path.clone(), None).unwrap();
+    assert_eq!(again.page_count, 2);
+    let _ = std::fs::remove_file(path);
+}
+
+/// Clearing resource lists must not take anything another page needs: every
+/// other page of real files looks exactly as before.
+#[test]
+fn redacting_one_page_leaves_the_others_as_they_were() {
+    let _guard = lock();
+    let Some(pdfium) = test_pdfium() else { return };
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map(|d| d.filter_map(|e| Some(e.ok()?.path())).collect())
+        .unwrap_or_default();
+    files.retain(|p| p.extension().is_some_and(|e| e == "pdf"));
+    for lists in [Lists::Shared, Lists::Inherited, Lists::SharedXObjects] {
+        let doc = shared_fixture(lists, true, "q 50 0 0 50 400 100 cm /Im0 Do Q\n");
+        files.push(write_temp(doc, &format!("others-{lists:?}")));
+    }
+    let mut compared = 0;
+    for path in &files {
+        let mut docs = HashMap::new();
+        let Ok(info) = open_doc(pdfium, &mut docs, &mut 1, path.clone(), None) else { continue };
+        let others = 1..info.page_count.min(8);
+        let look = |docs: &HashMap<u32, OpenDoc>| -> Vec<String> {
+            others.clone().map(|i| render_page(docs, info.id, i, 500, false).unwrap().data_url).collect()
+        };
+        let before = look(&docs);
+        let all = RedactRect { left: 0.0, bottom: 0.0, right: 9999.0, top: 9999.0 };
+        redact(pdfium, &mut docs, info.id, 0, all);
+        assert!(look(&docs) == before, "another page changed in {}", path.display());
+        compared += before.len();
+    }
+    assert!(compared >= 3);
 }

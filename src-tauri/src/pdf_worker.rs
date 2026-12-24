@@ -160,6 +160,9 @@ pub struct RedactVerification {
     pub regions_checked: u32,
     pub leftover: Vec<LeftoverText>,
     pub leftover_annotations: Vec<LeftoverAnnotation>,
+    /// Removed pictures and blocks of content, previews and private program
+    /// data that no page shows but the file still holds.
+    pub still_stored: u32,
     /// Full-document pattern re-sweep. Non-empty means sensitive-looking data
     /// is still in the file — either deliberately left or never marked.
     pub remaining_matches: Vec<RedactMatch>,
@@ -184,8 +187,14 @@ pub struct Unchecked {
     /// Alternative texts for screen readers tied to redacted pages: words about
     /// the content, stored without a position.
     pub descriptions: u32,
-    /// Set when notes, links and form fields could not be checked at all.
-    pub annotations_error: Option<String>,
+    /// Pages (0-based) whose drawing instructions could not be read, so what
+    /// they show is not known.
+    pub unreadable_pages: Vec<u16>,
+    /// Pages (0-based) that still show a picture or block of content a redaction
+    /// removed somewhere else.
+    pub still_shown: Vec<u16>,
+    /// Set when what the file stores could not be checked at all.
+    pub file_error: Option<String>,
 }
 
 /// One word-level change in a page's text, aligned to the other document's
@@ -514,6 +523,8 @@ struct OpenDoc {
     signed: bool,
     /// Hash of the file as it was opened or last written.
     on_disk: [u8; 32],
+    /// What redactions removed, for the check to look for in the file.
+    erased: std::collections::HashSet<crate::redact::Mark>,
 }
 
 /// The document, about to be changed. Every change must come through here:
@@ -858,6 +869,7 @@ fn open_doc(
         edited: false,
         signed,
         on_disk,
+        erased: Default::default(),
     };
     let info = make_info(id, &entry);
     docs.insert(id, entry);
@@ -2297,8 +2309,10 @@ fn delete_annotation(
 /// regenerated — this is real deletion, not a cover-up), then draw an opaque
 /// black box over each rect as the visible mark. Over-removes a text run that
 /// only partly overlaps a rect; that is the safe failure direction — better to
-/// drop a neighbouring word than to leak the redacted one. Notes, links and
-/// form fields are not page objects; redact.rs removes those first.
+/// drop a neighbouring word than to leak the redacted one. redact.rs does the
+/// rest: before this, the notes, links and form fields, which are not page
+/// objects; after it, everything the page no longer paints but the file still
+/// names. If any step fails, the document goes back to how it was.
 fn redact_regions(
     pdfium: &'static Pdfium,
     docs: &mut HashMap<u32, OpenDoc>,
@@ -2320,43 +2334,71 @@ fn redact_regions(
         });
     }
 
-    let (page_rects, has_annotations) = {
+    let page_rects = {
         let page = entry
             .doc
             .pages()
             .get(page_index.into())
             .map_err(|e| format!("Page {page_index} not found: {e}"))?;
         let ctx = space_ctx(&page);
-        let page_rects: Vec<crate::redact::Area> = rects
+        rects
             .iter()
             .map(|r| rect_to_page(ctx, r.left, r.bottom, r.right, r.top))
-            .collect();
-        (page_rects, !page.annotations().is_empty())
+            .collect::<Vec<crate::redact::Area>>()
     };
-    let is_xfa = entry.doc.form().is_some_and(|form| {
-        matches!(form.form_type(), PdfFormType::XfaFull | PdfFormType::XfaForeground)
-    });
-    let mut removed = crate::redact::Removed::default();
-    if has_annotations || is_xfa {
-        let page_count = entry.doc.pages().len() as usize;
-        let plain = snapshot_plain_bytes(docs, id, qpdf)?;
-        let (bytes, counts) =
-            crate::redact::scrub(&plain, page_index, page_count, &page_rects)?;
-        let entry = docs.get_mut(&id).ok_or("Document is not open")?;
-        entry.doc = reopen(pdfium, bytes, None, page_count as PdfPageIndex)?;
-        // The snapshot is decrypted and has real appearance streams (as in
-        // signing); save_password still re-encrypts on save.
-        entry.doc_password = None;
-        entry.session_highlights.clear();
-        removed = counts;
-    }
+    let page_count = entry.doc.pages().len();
+    let plain = snapshot_plain_bytes(docs, id, qpdf)?;
+    let (scrubbed, removed) =
+        crate::redact::scrub(&plain, page_index, page_count as usize, &page_rects)?;
+    let doc = reopen(pdfium, scrubbed.clone(), None, page_count)?;
     let entry = edit(docs, id)?;
+    entry.doc = doc;
+    // The snapshot is decrypted and has real appearance streams (as in
+    // signing); save_password still re-encrypts on save.
+    entry.doc_password = None;
+    entry.session_highlights.clear();
 
+    let result = remove_objects(&mut entry.doc, page_index, &page_rects).and_then(|counts| {
+        let after = snapshot_plain_bytes(docs, id, qpdf)?;
+        let (bytes, erased) =
+            crate::redact::clean_up(&scrubbed, &after, page_index, page_count as usize)?;
+        let doc = reopen(pdfium, bytes, None, page_count)?;
+        Ok((doc, erased, counts))
+    });
+    let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    let (removed_text, removed_images, removed_other) = match result {
+        Ok((doc, erased, counts)) => {
+            entry.doc = doc;
+            entry.erased.extend(erased);
+            counts
+        }
+        Err(e) => {
+            entry.doc = reopen(pdfium, plain, None, page_count)?;
+            return Err(e);
+        }
+    };
+    Ok(RedactOutcome {
+        objects: obj_infos(&entry.doc, page_index)?,
+        removed_text,
+        removed_images,
+        removed_other,
+        removed_notes: removed.notes,
+        removed_links: removed.links,
+        removed_fields: removed.fields,
+    })
+}
+
+/// Take every page object touching `page_rects` off the page and paint black
+/// there. Returns how many were text, pictures and anything else.
+fn remove_objects(
+    doc: &mut PdfDocument<'static>,
+    page_index: u16,
+    page_rects: &[crate::redact::Area],
+) -> Result<(u32, u32, u32), String> {
     // Collect the page objects the rects touch — counted by kind, so the
     // report can say what was actually deleted.
     let (to_remove, removed_text, removed_images, removed_other) = {
-        let page = entry
-            .doc
+        let page = doc
             .pages()
             .get(page_index.into())
             .map_err(|e| format!("Page {page_index} not found: {e}"))?;
@@ -2382,7 +2424,7 @@ fn redact_regions(
     // Build the black cover boxes before taking the page mutably (each borrows
     // the document immutably, same as add_ink builds its strokes up front).
     let mut boxes = Vec::with_capacity(page_rects.len());
-    for &(l, b, r, t) in &page_rects {
+    for &(l, b, r, t) in page_rects {
         let rect = PdfRect::new(
             PdfPoints::new(b),
             PdfPoints::new(l),
@@ -2391,7 +2433,7 @@ fn redact_regions(
         );
         let black = PdfColor::new(0, 0, 0, 255);
         let path = PdfPagePathObject::new_rect(
-            &entry.doc,
+            doc,
             rect,
             Some(black),
             Some(PdfPoints::new(1.0)),
@@ -2402,8 +2444,7 @@ fn redact_regions(
     }
 
     {
-        let mut page = entry
-            .doc
+        let mut page = doc
             .pages()
             .get(page_index.into())
             .map_err(|e| format!("Page {page_index} not found: {e}"))?;
@@ -2424,20 +2465,13 @@ fn redact_regions(
         }
         page.regenerate_content().map_err(|e| format!("Could not update the page: {e}"))?;
     }
-    Ok(RedactOutcome {
-        objects: obj_infos(&entry.doc, page_index)?,
-        removed_text,
-        removed_images,
-        removed_other,
-        removed_notes: removed.notes,
-        removed_links: removed.links,
-        removed_fields: removed.fields,
-    })
+    Ok((removed_text, removed_images, removed_other))
 }
 
 /// The proof pass behind the post-redaction report: walk every character on
 /// each redacted page and flag any glyph still positioned inside an applied
-/// rect, read the file's notes, links and form fields back the same way, then
+/// rect, read the file's notes, links and form fields back the same way, look
+/// for the removed pictures and blocks of content anywhere in the file, then
 /// re-run the pattern sweep over the page text of the whole document. Read-only.
 fn verify_redactions(
     docs: &mut HashMap<u32, OpenDoc>,
@@ -2447,7 +2481,7 @@ fn verify_redactions(
     qpdf: Option<&std::path::Path>,
 ) -> Result<RedactVerification, String> {
     let plain = snapshot_plain_bytes(docs, id, qpdf);
-    let doc = &docs.get(&id).ok_or("Document is not open")?.doc;
+    let OpenDoc { doc, erased, .. } = docs.get(&id).ok_or("Document is not open")?;
     let mut boxes = std::collections::BTreeMap::new();
 
     let mut pages: Vec<u16> = regions.iter().map(|r| r.page).collect();
@@ -2498,9 +2532,13 @@ fn verify_redactions(
     }
 
     let mut leftover_annotations = Vec::new();
+    let mut still_stored = 0;
     let page_count = doc.pages().len() as usize;
-    match plain.and_then(|bytes| crate::redact::inspect(&bytes, page_count, &boxes)) {
+    match plain.and_then(|bytes| crate::redact::inspect(&bytes, page_count, &boxes, erased)) {
         Ok(found) => {
+            still_stored = found.still_stored;
+            unchecked.unreadable_pages = found.unreadable.into_iter().collect();
+            unchecked.still_shown = found.still_shown.into_iter().collect();
             unchecked.unplaced_annotations = found.unplaced;
             unchecked.descriptions = found.descriptions;
             leftover_annotations = found
@@ -2509,7 +2547,7 @@ fn verify_redactions(
                 .map(|(page, kind)| LeftoverAnnotation { page, kind: kind.to_string() })
                 .collect();
         }
-        Err(e) => unchecked.annotations_error = Some(e),
+        Err(e) => unchecked.file_error = Some(e),
     }
 
     unchecked.pages.sort_unstable();
@@ -2518,6 +2556,7 @@ fn verify_redactions(
         regions_checked: regions.len() as u32,
         leftover,
         leftover_annotations,
+        still_stored,
         remaining_matches,
         unchecked,
     })

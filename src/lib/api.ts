@@ -142,6 +142,8 @@ export interface RedactVerification {
   leftover: LeftoverText[];
   /** Notes, links or form fields still touching a redacted area. */
   leftover_annotations: { page: number; kind: string }[];
+  /** Removed pictures and other hidden copies the file still holds. */
+  still_stored: number;
   remaining_matches: RedactMatch[];
   /** What the checks could not look at; anything here means "not verified". */
   unchecked: {
@@ -151,8 +153,12 @@ export interface RedactVerification {
     unplaced_objects: number;
     unplaced_annotations: number;
     descriptions: number;
-    /** Why notes, links and form fields could not be checked at all, or null. */
-    annotations_error: string | null;
+    /** Pages whose drawing instructions could not be read. */
+    unreadable_pages: number[];
+    /** Pages still showing something a redaction removed elsewhere. */
+    still_shown: number[];
+    /** Why the file's contents could not be checked at all, or null. */
+    file_error: string | null;
   };
 }
 

@@ -33,6 +33,7 @@ rand = { version = "0.10.2", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 tauri-plugin-dialog = "2.7.1"
 lopdf = "0.43.0"
+flate2 = "1"
 regex = "1.11.1"
 # Digital signing (PAdES B-B) — pure-Rust RustCrypto 0.7-era stack, pinned to
 # one generation (der 0.7 / cms 0.2) so cert types pass cleanly between crates.

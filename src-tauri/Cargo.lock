@@ -3110,6 +3110,7 @@ dependencies = [
  "const-oid 0.9.6",
  "der",
  "ed25519-dalek",
+ "flate2",
  "image",
  "lopdf",
  "p12-keystore",

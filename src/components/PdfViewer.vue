@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { api, type A11yFixes, type A11yReport, type DocInfo, type FieldInfo, type ObjInfo, type PageDiff, type RedactMatch, type RedactVerification, type SearchHit, type Settings, type StoreCert } from "../lib/api";
+import { leftoverCount, uncheckedReasons } from "../lib/redaction";
 import { applyDrafts, sameText, saveAsking, timestampBlocked, type OpenWork } from "../lib/unsaved";
 import Icon from "./Icon.vue";
 
@@ -126,29 +127,12 @@ const reportRemovedTotal = computed(() => {
 });
 const reportLeftover = computed(() => {
   const v = redactReport.value?.verify;
-  return v ? v.leftover.length + v.leftover_annotations.length : 0;
+  return v ? leftoverCount(v) : 0;
 });
 /** Why the proof pass is incomplete, or "" when it looked at everything. */
 const reportUnchecked = computed(() => {
-  const u = redactReport.value?.verify?.unchecked;
-  if (!u) return "";
-  const parts: string[] = [];
-  if (u.pages.length) {
-    const shown = u.pages.slice(0, 20).map((p) => p + 1).join(", ");
-    const more = u.pages.length > 20 ? ` and ${u.pages.length - 20} more` : "";
-    parts.push(`the text on page ${shown}${more} could not be read`);
-  }
-  if (u.unplaced_chars) parts.push(`${u.unplaced_chars} character(s) on redacted pages have no position`);
-  if (u.unplaced_matches) parts.push(`${u.unplaced_matches} sensitive pattern(s) have no position on the page`);
-  if (u.unplaced_objects) parts.push(`${u.unplaced_objects} item(s) on redacted pages have no position`);
-  if (u.unplaced_annotations) {
-    parts.push(`${u.unplaced_annotations} note(s), link(s) or form field(s) on redacted pages have no position`);
-  }
-  if (u.descriptions) {
-    parts.push(`${u.descriptions} hidden description(s) for screen readers may repeat what was removed`);
-  }
-  if (u.annotations_error) parts.push(`notes, links and form fields could not be checked (${u.annotations_error})`);
-  return parts.join("; ");
+  const v = redactReport.value?.verify;
+  return v ? uncheckedReasons(v).join("; ") : "";
 });
 const redactScanOpen = ref(false);
 const scanning = ref(false);
@@ -2063,7 +2047,7 @@ onBeforeUnmount(() => {
               ? "⚠ Something is still readable under a redacted area — do NOT send this file:"
               : reportUnchecked
               ? "Nothing was found under the redacted areas in the parts that could be checked."
-              : "✓ Verified: no text, note, link or form field is left under the redacted areas." }}
+              : "✓ Verified: no text, note, link or form field is left under the redacted areas, and no removed picture is left in the file." }}
           </p>
           <ul v-if="reportLeftover" class="report-list">
             <li v-for="(l, i) in redactReport.verify.leftover" :key="'lo' + i">
@@ -2071,6 +2055,9 @@ onBeforeUnmount(() => {
             </li>
             <li v-for="(l, i) in redactReport.verify.leftover_annotations" :key="'la' + i">
               p.{{ l.page + 1 }} — {{ l.kind }}
+            </li>
+            <li v-if="redactReport.verify.still_stored">
+              {{ redactReport.verify.still_stored }} removed picture(s) or other hidden copies are still stored in the file
             </li>
           </ul>
 
