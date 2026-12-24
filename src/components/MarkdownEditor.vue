@@ -16,6 +16,7 @@ import ImageExt from "@tiptap/extension-image";
 import LinkExt from "@tiptap/extension-link";
 import Placeholder from "@tiptap/extension-placeholder";
 import { api } from "../lib/api";
+import type { OpenWork } from "../lib/unsaved";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{ openPath?: string }>();
@@ -162,6 +163,15 @@ async function saveAs() {
     busy.value = false;
   }
 }
+
+const openWork: OpenWork = {
+  name: () => title.value,
+  busy: () => busy.value,
+  dirty: () => dirty.value,
+  commit: async () => true, // typing goes straight into the document
+  save: saveNow,
+};
+defineExpose({ openWork });
 
 // ---- link popover ----
 const linkPromptOpen = ref(false);
