@@ -21,8 +21,8 @@ src/                Vue 3 + TypeScript + Vite frontend (PDF viewer, Markdown
 src-tauri/          Tauri v2 shell, pure Rust (no sidecar runtime)
   src/pdf_worker.rs  Dedicated engine thread owning PDFium (not thread-safe) +
                      all open documents; commands talk to it over mpsc
-  src/redact.rs      Redaction of what is not page content: notes, links, form
-                     fields and their stored values
+  src/redact.rs      The rest of redaction: notes, links, form fields, stored
+                     values, and anything removed that the file still names
   src/safe_write.rs  Every save: temporary file in the same folder, flushed and
                      checked, then swapped in for the old file
   src/license.rs     Ed25519 lease verification (offline, pubkey baked in)
@@ -82,9 +82,12 @@ PD-EZ redaction removes the underlying page objects rather than drawing a black
 box over them, which is the correct approach and the one most cheap tools get
 wrong. Notes, links and form fields that touch a box go too, with their stored
 values and drawn appearances. A field that also appears on another page loses its
-value there as well, because both places show the same stored value. The report
-names what it could not check, and says "Verified" only when there is nothing on
-that list.
+value there as well, because both places show the same stored value. Removed
+pictures and blocks of content are erased from the file, along with the page's
+stored preview and private program data. If the same picture is also shown
+somewhere else, it stays there and the report names the page. The report also
+names what it could not check, and says "Verified" only when nothing is on
+either list.
 
 It is still **not certified for legal, medical, or classified material.**
 No independent audit has been performed. If a failed redaction would cause real
@@ -102,6 +105,12 @@ It does **not** build tags for an untagged file, and passing it does **not**
 mean a file meets PDF/UA, WCAG, Section 508 or any other standard. Reading
 order, headings and whether alt text is meaningful still need a person.
 A signed file is left alone, since changing it would break the signature.
+
+## Signed files
+
+A signature covers the exact bytes of a file. Saving a signed file you did not
+change copies it byte for byte. Saving changes ends the signature, so PD-EZ asks
+first. It does not add a second signature to a file that already has one.
 
 ## Printing
 
