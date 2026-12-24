@@ -19,7 +19,7 @@ use cms::builder::{SignedDataBuilder, SignerInfoBuilder};
 use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::signed_data::{EncapsulatedContentInfo, SignerIdentifier};
 use der::{Decode, Encode};
-use lopdf::{Dictionary, Document, Object, StringFormat};
+use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 use p12_keystore::KeyStore;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
@@ -225,14 +225,7 @@ fn add_signature_field(doc: &mut Document, params: &SignParams) -> Result<(), St
     let field_id = doc.add_object(Object::Dictionary(field));
 
     // Attach the widget to the page's /Annots.
-    let page = doc
-        .get_object_mut(first_page)
-        .and_then(|o| o.as_dict_mut())
-        .map_err(|e| format!("Page dictionary: {e}"))?;
-    match page.get_mut(b"Annots") {
-        Ok(Object::Array(a)) => a.push(Object::Reference(field_id)),
-        _ => page.set("Annots", Object::Array(vec![Object::Reference(field_id)])),
-    }
+    append_to_list(doc, first_page, b"Annots", field_id)?;
 
     // Register the field in the AcroForm and enable SigFlags.
     let root_id = match doc.trailer.get(b"Root") {
@@ -251,10 +244,6 @@ fn add_signature_field(doc: &mut Document, params: &SignParams) -> Result<(), St
         Some(Object::Dictionary(d)) => d.clone(),
         _ => Dictionary::new(),
     };
-    match af.get_mut(b"Fields") {
-        Ok(Object::Array(a)) => a.push(Object::Reference(field_id)),
-        _ => af.set("Fields", Object::Array(vec![Object::Reference(field_id)])),
-    }
     af.set("SigFlags", Object::Integer(3)); // SignaturesExist | AppendOnly
     let af_id = match existing_af {
         Some(Object::Reference(id)) => {
@@ -268,6 +257,39 @@ fn add_signature_field(doc: &mut Document, params: &SignParams) -> Result<(), St
         .and_then(|o| o.as_dict_mut())
         .map_err(|e| format!("Document catalog: {e}"))?;
     catalog.set("AcroForm", Object::Reference(af_id));
+    append_to_list(doc, af_id, b"Fields", field_id)
+}
+
+/// Add `item` to the array under `key` of dictionary `owner`, whether the array
+/// sits right there or is an object of its own. A list that is there but can't
+/// be read is an error: replacing it would drop what it holds.
+fn append_to_list(
+    doc: &mut Document,
+    owner: ObjectId,
+    key: &[u8],
+    item: ObjectId,
+) -> Result<(), String> {
+    let label = String::from_utf8_lossy(key).into_owned();
+    let dict = doc.get_dictionary(owner).map_err(|e| format!("Could not read /{label}: {e}"))?;
+    let shared = match dict.get(key) {
+        Ok(list) => match doc.dereference(list) {
+            Ok((id, Object::Array(_))) => id,
+            Ok((_, Object::Null)) => None,
+            _ => return Err(format!("This PDF's /{label} list is damaged, so it was not signed")),
+        },
+        Err(_) => None,
+    };
+    let item = Object::Reference(item);
+    if let Some(id) = shared {
+        let list = doc.get_object_mut(id).and_then(|o| o.as_array_mut());
+        list.map_err(|e| format!("Could not read /{label}: {e}"))?.push(item);
+        return Ok(());
+    }
+    let dict = doc.get_dictionary_mut(owner).map_err(|e| format!("Could not read /{label}: {e}"))?;
+    match dict.get_mut(key) {
+        Ok(Object::Array(list)) => list.push(item),
+        _ => dict.set(key, vec![item]),
+    }
     Ok(())
 }
 
@@ -625,6 +647,57 @@ mod tests {
         let signed_attrs_der = attrs.to_der().unwrap();
         let sig = Signature::try_from(si.signature.as_bytes()).unwrap();
         vk.verify(&signed_attrs_der, &sig).expect("PKCS#7 signature must verify");
+    }
+
+    /// Signing adds its field to the form; it must never drop what is there,
+    /// whether the lists sit inside their parent or are separate objects.
+    #[test]
+    fn signing_keeps_existing_annotations_and_fields() {
+        use lopdf::dictionary;
+        let pfx = make_test_pfx("zuga");
+        for (annots_ref, fields_ref, form_ref) in
+            [(false, false, false), (false, false, true), (true, true, false), (true, true, true)]
+        {
+            let label = format!("annots {annots_ref}, fields {fields_ref}, form {form_ref}");
+            let mut doc = Document::load_mem(&minimal_pdf()).unwrap();
+            let page_id = doc.get_pages()[&1];
+            let widget = |n: &str| dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::string_literal(n), "V" => Object::string_literal("kept"),
+                "Rect" => vec![10.into(), 10.into(), 90.into(), 30.into()],
+            };
+            let ids = [doc.add_object(widget("first")), doc.add_object(widget("second"))];
+            let list = || Object::Array(ids.map(Object::Reference).to_vec());
+            let annots = if annots_ref { doc.add_object(list()).into() } else { list() };
+            doc.get_dictionary_mut(page_id).unwrap().set("Annots", annots);
+            let fields = if fields_ref { doc.add_object(list()).into() } else { list() };
+            let form = dictionary! { "Fields" => fields };
+            let form = if form_ref { doc.add_object(form).into() } else { Object::Dictionary(form) };
+            doc.catalog_mut().unwrap().set("AcroForm", form);
+            let mut pdf = Vec::new();
+            doc.save_to(&mut pdf).unwrap();
+
+            let params =
+                SignParams { reason: String::new(), name: String::new(), location: String::new() };
+            let signed = sign_pdf(pdf, &pfx, "zuga", &params).unwrap();
+            super::test_support::verify_signed_pdf(&signed);
+
+            let out = Document::load_mem(&signed).unwrap();
+            let names = |o: &Object| -> Vec<String> {
+                let list = out.dereference(o).unwrap().1.as_array().unwrap();
+                list.iter()
+                    .map(|e| {
+                        let d = out.dereference(e).unwrap().1.as_dict().unwrap();
+                        String::from_utf8(d.get(b"T").unwrap().as_str().unwrap().to_vec()).unwrap()
+                    })
+                    .collect()
+            };
+            let want = ["first", "second", "ZugaSignature1"];
+            let page = out.get_dictionary(out.get_pages()[&1]).unwrap();
+            assert_eq!(names(page.get(b"Annots").unwrap()), want, "annotations: {label}");
+            let form = out.dereference(out.catalog().unwrap().get(b"AcroForm").unwrap()).unwrap().1;
+            assert_eq!(names(form.as_dict().unwrap().get(b"Fields").unwrap()), want, "fields: {label}");
+        }
     }
 
     #[test]
