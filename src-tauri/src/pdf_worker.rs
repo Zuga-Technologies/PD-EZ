@@ -1531,6 +1531,9 @@ fn set_text_object(
             .get(index.into())
             .map_err(|e| format!("Object not found: {e}"))?;
         let text_obj = object.as_text_object().ok_or("That object is not text")?;
+        if text_obj.text() == text {
+            return obj_infos(&entry.doc, page_index); // nothing to do, so keep the font
+        }
         let font_name = text_obj.font().name();
         let subset = font_name.len() > 7 && font_name.as_bytes()[6] == b'+';
         let bounds = object.bounds().map_err(|e| format!("Object bounds: {e}"))?;
@@ -1946,6 +1949,9 @@ fn merge_append(
     paths: &[PathBuf],
 ) -> Result<DocInfo, String> {
     let entry = docs.get_mut(&id).ok_or("Document is not open")?;
+    // Open every file before adding any page: one bad file must not leave the
+    // pages of the others behind.
+    let mut others = Vec::with_capacity(paths.len());
     for path in paths {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let bytes =
@@ -1958,11 +1964,16 @@ fn merge_append(
                 }
                 other => format!("Could not open {name}: {other}"),
             })?;
-        entry
-            .doc
-            .pages_mut()
-            .append(&other)
-            .map_err(|e| format!("Could not merge {name}: {e}"))?;
+        others.push((name, other));
+    }
+    let before = entry.doc.pages().len();
+    for (name, other) in &others {
+        if let Err(e) = entry.doc.pages_mut().append(other) {
+            for index in (before..entry.doc.pages().len()).rev() {
+                let _ = entry.doc.pages().get(index).and_then(|page| page.delete());
+            }
+            return Err(format!("Could not merge {name}: {e}"));
+        }
     }
     Ok(make_info(id, entry))
 }
